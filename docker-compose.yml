@@ -11,6 +11,9 @@ services:
       DB_PATH: "/data/trust-agent-cloud.db"
       KEYSTORE_PATH: "/data/trust-agent-cloud-keystore.json"
       KEYSTORE_KEK: "${TRUSTAGENT_KEYSTORE_KEK}"
+      TRUSTED_EXTERNAL_EXECUTOR_DIDS: "${TRUSTED_EXTERNAL_EXECUTOR_DIDS:-did:bank:external-clearing}"
+      DEMO_MODE: "${DEMO_MODE:-true}"
+      CORS_ORIGIN: "http://localhost:3000,http://127.0.0.1:3000"
     volumes:
       - trust-agent-cloud-data:/data
     healthcheck:
@@ -41,6 +44,31 @@ services:
     volumes:
       - bank-b-data:/data
 
+  external-bank:
+    build:
+      context: .
+      dockerfile: external-bank/Dockerfile
+    container_name: external-bank
+    ports:
+      - "3004:3004"
+    environment:
+      PORT: "3004"
+      TRUSTAGENT_URL: "http://trust-agent-cloud:3003"
+      KEYSTORE_PATH: "/data/external-bank-keystore.json"
+      KEYSTORE_KEK: "${EXTERNAL_BANK_KEYSTORE_KEK}"
+      DEMO_MODE: "${DEMO_MODE:-true}"
+      CORS_ORIGIN: "http://localhost:3000,http://127.0.0.1:3000"
+    volumes:
+      - external-bank-data:/data
+    depends_on:
+      trust-agent-cloud:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3004/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   bank-b-proxy:
     build:
       context: .
@@ -53,12 +81,17 @@ services:
       DB_PATH: "/data/bank-b.db"
       ANCHOR_URL: "http://bank-b-anchor:5001"
       TRUSTAGENT_URL: "http://trust-agent-cloud:3003"
+      EXTERNAL_BANK_URL: "http://external-bank:3004"
       KEYSTORE_PATH: "/data/bank-b-keystore.json"
       KEYSTORE_KEK: "${BANK_B_KEYSTORE_KEK}"
+      DEMO_MODE: "${DEMO_MODE:-true}"
+      POLICY_MODE: "enforcement"
     volumes:
       - bank-b-data:/data
     depends_on:
       trust-agent-cloud:
+        condition: service_healthy
+      external-bank:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://localhost:3002/health').then(r=>r.ok?process.exit(0):process.exit(1)).catch(()=>process.exit(1))"]
@@ -81,6 +114,7 @@ services:
       DB_PATH: "/data/bank-a.db"
       KEYSTORE_PATH: "/data/bank-a-keystore.json"
       KEYSTORE_KEK: "${BANK_A_KEYSTORE_KEK}"
+      DEMO_MODE: "${DEMO_MODE:-true}"
       # Delta #5: WORM content store — per-holder envelope-encryption KEKs.
       # All four must be set for Bank-A to actually store/cross-push content;
       # if any is missing the proxy logs a warning and skips WORM storage
@@ -167,3 +201,4 @@ volumes:
   bank-a-data:
   bank-b-data:
   trust-agent-cloud-data:
+  external-bank-data:
