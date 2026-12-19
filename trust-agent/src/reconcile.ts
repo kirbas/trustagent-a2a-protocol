@@ -309,7 +309,7 @@ export async function reconcileChain(input: ReconcileChainInput): Promise<Reconc
     mandateStage = makeStage("MANDATE", "MISSING", "Mandate envelope is missing");
   } else {
     const basics = await verifyMandateBasics(mandate, observedAt.mandate ?? mandate.timestamp, resolveKey);
-    mandateScope = basics.scope;
+    mandateScope = basics.validTypeAndScope && basics.sigValid && basics.mandateHash ? basics.scope : null;
     mandateHash = basics.mandateHash;
     const signerKid = basics.sig?.kid ?? mandate.signatures?.[0]?.kid ?? null;
     const expiryCheckTs = observedAt.intent ?? intent?.timestamp;
@@ -358,7 +358,7 @@ export async function reconcileChain(input: ReconcileChainInput): Promise<Reconc
     const sigValid = validMeta && (await verifySingleSig(intent as unknown as Record<string, unknown>, sig, "proxy", undefined, observedAt.intent ?? intent.timestamp, resolveKey));
     intentHash = validMeta ? tryOrNull(() => computeEnvelopeHash(intent as unknown as Record<string, unknown>)) : null;
     intentProxyDid = sigValid && sig ? didFromKid(sig.kid) : null;
-    intentPayment = tryOrNull(() => validatePaymentTerms(intent.payment));
+    intentPayment = validMeta && sigValid && intentHash ? tryOrNull(() => validatePaymentTerms(intent.payment)) : null;
 
     if (!validMeta || !sigValid || !intentHash) {
       stageReason.INTENT = "INTENT_INVALID_SIGNATURE";
@@ -523,19 +523,24 @@ export async function reconcileChain(input: ReconcileChainInput): Promise<Reconc
 
   if (blockedPreExecution) {
     verdict = "REJECTED_BY_POLICY";
-    firstDivergenceStage = firstMismatch?.stage ?? null;
-    reasonCode = firstMismatch?.stage === "MANDATE" ? stageReason.MANDATE! : "POLICY_BLOCKED_INTENT_MISMATCH";
+    if (mandateStage.status === "MISSING") {
+      firstDivergenceStage = "MANDATE";
+      reasonCode = "MANDATE_MISSING";
+    } else {
+      firstDivergenceStage = firstMismatch?.stage ?? null;
+      reasonCode = firstMismatch?.stage === "MANDATE" ? stageReason.MANDATE! : "POLICY_BLOCKED_INTENT_MISMATCH";
+    }
     summary = `Blocked pre-execution at ${firstDivergenceStage ?? "ACCEPTANCE"} (${reasonCode}).`;
-  } else if (firstMismatch) {
-    verdict = "DIVERGENCE_DETECTED";
-    firstDivergenceStage = firstMismatch.stage;
-    reasonCode = stageReason[firstMismatch.stage]!;
-    summary = `Divergence detected at ${firstDivergenceStage} (${reasonCode}): ${firstMismatch.summary}.`;
   } else if (mandateStage.status === "MISSING") {
     verdict = "DIVERGENCE_DETECTED";
     firstDivergenceStage = "MANDATE";
     reasonCode = "MANDATE_MISSING";
     summary = "Divergence detected at MANDATE (MANDATE_MISSING): Mandate envelope is missing.";
+  } else if (firstMismatch) {
+    verdict = "DIVERGENCE_DETECTED";
+    firstDivergenceStage = firstMismatch.stage;
+    reasonCode = stageReason[firstMismatch.stage]!;
+    summary = `Divergence detected at ${firstDivergenceStage} (${reasonCode}): ${firstMismatch.summary}.`;
   } else if (externalStage.status === "UNCONFIRMED") {
     verdict = "UNCONFIRMED";
     reasonCode = "SENT_NOT_CREDITED";

@@ -619,6 +619,118 @@ describe("reconcileChain", () => {
     expect(rBypass.verdict).toBe("DIVERGENCE_DETECTED");
     expect(rBypass.blocked_pre_execution).toBe(false);
   });
+
+  it("prioritizes MANDATE_MISSING over later mismatches and does not leak unauthenticated mandate/intent fields downstream", async () => {
+    const f = await setupFixture();
+
+    // Missing mandate + later stage MISMATCH (external account swap) -> MANDATE_MISSING wins
+    const swappedExt = await buildExternalConfirmationEnvelope({
+      traceId: f.intent.trace_id,
+      executorDid: "did:bank:external-clearing",
+      externalRef: "CLR-NO-MANDATE",
+      settlementStatus: "CREDITED",
+      settled: { ...f.payment, account: "ACC-DIVERTED-666" },
+      executorKey: f.extKey,
+    });
+    const rMissingWithLaterMismatch = await reconcileChain({
+      traceId: f.intent.trace_id,
+      intent: f.intent,
+      acceptance: f.acceptance,
+      execution: f.execution,
+      externalConfirmation: swappedExt,
+      resolveKey: f.resolveKey,
+      trustedExternalExecutorDids: TRUSTED_EXECUTORS,
+      observedAt: f.observedAt,
+    });
+    expect(rMissingWithLaterMismatch.verdict).toBe("DIVERGENCE_DETECTED");
+    expect(rMissingWithLaterMismatch.first_divergence_stage).toBe("MANDATE");
+    expect(rMissingWithLaterMismatch.reason_code).toBe("MANDATE_MISSING");
+
+    // Missing mandate + REJECTED acceptance (no execution/external) -> REJECTED_BY_POLICY at MANDATE (MANDATE_MISSING)
+    const rejected = await buildAcceptanceReceipt({
+      intentEnvelope: f.intent,
+      policyEvalInput: { decision: "REJECTED" },
+      proxyKey: f.proxyBKey,
+      decision: "REJECTED",
+    });
+    const rMissingRejected = await reconcileChain({
+      traceId: f.intent.trace_id,
+      intent: f.intent,
+      acceptance: rejected,
+      resolveKey: f.resolveKey,
+      trustedExternalExecutorDids: TRUSTED_EXECUTORS,
+      observedAt: f.observedAt,
+    });
+    expect(rMissingRejected.verdict).toBe("REJECTED_BY_POLICY");
+    expect(rMissingRejected.first_divergence_stage).toBe("MANDATE");
+    expect(rMissingRejected.reason_code).toBe("MANDATE_MISSING");
+    expect(rMissingRejected.blocked_pre_execution).toBe(true);
+
+    // Forged mandate with spoofed scope must NOT leak into payment_comparison or downstream diffs
+    const forgedMandate = {
+      ...f.mandate,
+      scope: { ...f.mandate.scope, account: "ACC-SPOOFED-MANDATE", max_amount_usd: 1 },
+      signatures: [await signEnvelope(f.mandate as unknown as Record<string, unknown>, f.proxyAKey, "principal")],
+    };
+    const rForgedMandate = await reconcileChain({
+      traceId: f.intent.trace_id,
+      mandate: forgedMandate,
+      intent: f.intent,
+      acceptance: f.acceptance,
+      execution: f.execution,
+      externalConfirmation: f.externalConfirmation,
+      resolveKey: f.resolveKey,
+      trustedExternalExecutorDids: TRUSTED_EXECUTORS,
+      observedAt: f.observedAt,
+    });
+    expect(rForgedMandate.first_divergence_stage).toBe("MANDATE");
+    expect(rForgedMandate.reason_code).toBe("MANDATE_INVALID_SIGNATURE");
+    expect(rForgedMandate.payment_comparison.mandate).toBeNull();
+    expect(rForgedMandate.stages[1].status).toBe("OK");
+    expect(rForgedMandate.stages[1].diffs).toEqual([]);
+    expect(rForgedMandate.stages[4].status).toBe("OK");
+    expect(rForgedMandate.stages[4].diffs).toEqual([]);
+
+    // Tampered intent payment must NOT leak into payment_comparison or downstream external diffs
+    const tamperedIntent = {
+      ...f.intent,
+      payment: { ...f.payment, account: "ACC-TAMPERED-INTENT" },
+    };
+    const rTamperedIntent = await reconcileChain({
+      traceId: f.intent.trace_id,
+      mandate: f.mandate,
+      intent: tamperedIntent,
+      acceptance: f.acceptance,
+      execution: f.execution,
+      externalConfirmation: f.externalConfirmation,
+      resolveKey: f.resolveKey,
+      trustedExternalExecutorDids: TRUSTED_EXECUTORS,
+      observedAt: f.observedAt,
+    });
+    expect(rTamperedIntent.first_divergence_stage).toBe("INTENT");
+    expect(rTamperedIntent.reason_code).toBe("INTENT_INVALID_SIGNATURE");
+    expect(rTamperedIntent.payment_comparison.intent).toBeNull();
+    expect(rTamperedIntent.stages[4].status).toBe("OK");
+    expect(rTamperedIntent.stages[4].diffs).toEqual([]);
+
+    // Authentic intent with INTENT_MISMATCH (valid signature) MUST still show in payment_comparison.intent
+    const roguePay = { ...f.payment, account: "ACC-ROGUE-999" };
+    const { envelope: rogueIntent } = await buildIntentEnvelope({
+      initiatorDid: "did:workload:bank-a-agent", vcRef: "vc:test", targetDid: "did:workload:bank-b-proxy",
+      mcpDeploymentId: "did:workload:bank-b-proxy", toolName: "execute_payment", toolSchemaHash: "h1", mcpSessionId: "s1",
+      args: roguePay, proxyKey: f.proxyAKey, mandateHash: f.mandateHash, payment: roguePay,
+    });
+    const rAuthenticMismatch = await reconcileChain({
+      traceId: rogueIntent.trace_id,
+      mandate: f.mandate,
+      intent: rogueIntent,
+      resolveKey: f.resolveKey,
+      trustedExternalExecutorDids: TRUSTED_EXECUTORS,
+      observedAt: f.observedAt,
+    });
+    expect(rAuthenticMismatch.reason_code).toBe("INTENT_MISMATCH");
+    expect(rAuthenticMismatch.payment_comparison.intent?.account).toBe("ACC-ROGUE-999");
+  });
 });
 
 describe("evaluateMandatePolicy", () => {
