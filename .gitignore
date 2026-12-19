@@ -52,3 +52,7 @@ _local-archive/
 
 # Third-party AI-agent skill plugins (installed locally, not project code)
 .agents/skills/
+
+# Git worktrees & superpowers SDD scratch
+.worktrees/
+.superpowers/
