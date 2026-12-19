@@ -29,7 +29,14 @@
 import { verifySignature, signEnvelope } from "./crypto.js";
 import type { KeyPair } from "./crypto.js";
 import { buildIntentEnvelope, buildAcceptanceReceipt, buildExecutionEnvelope } from "./envelopes.js";
-import type { IntentEnvelope, AcceptanceReceipt, ExecutionEnvelope, ContentProvenanceReceipt } from "./envelopes.js";
+import type {
+  IntentEnvelope,
+  AcceptanceReceipt,
+  ExecutionEnvelope,
+  ContentProvenanceReceipt,
+  MandateEnvelope,
+  PaymentTerms,
+} from "./envelopes.js";
 import type { CoSignReceipt } from "./co-sign.js";
 import { DegradedModeGate } from "./degraded-mode.js";
 import type { DegradedRecord } from "./degraded-mode.js";
@@ -58,6 +65,16 @@ export interface McpToolCall {
     _mcp_session_id: string;
     /** Injected by Proxy A: estimated cost in USD (for budget check) */
     _estimated_cost_usd?: number;
+    /** Injected by Proxy A: SHA-256 hash of authorizing MandateEnvelope */
+    _mandate_hash?: string;
+    /** Injected by Proxy A: structured payment terms */
+    _payment?: PaymentTerms;
+    /** Injected by Proxy A: authorizing MandateEnvelope forwarded to Proxy B */
+    _mandate?: MandateEnvelope;
+    /** Injected by Proxy A: mandate policy mode */
+    _policy_mode?: "passive" | "enforcement";
+    /** Injected by Proxy A: simulated settlement scenario */
+    _settlement_scenario?: string;
   };
 }
 
@@ -85,12 +102,12 @@ export interface McpToolResult {
 }
 
 // MCP error codes
-const ERR_UNAUTHORIZED = -32001;
-const ERR_BUDGET_EXCEEDED = -32002;
-const ERR_REPLAY = -32003;
-const ERR_EXPIRED = -32004;
-const ERR_INVALID_SIGNATURE = -32005;
-const ERR_WITNESS_UNAVAILABLE = -32006;
+export const ERR_UNAUTHORIZED = -32001;
+export const ERR_BUDGET_EXCEEDED = -32002;
+export const ERR_REPLAY = -32003;
+export const ERR_EXPIRED = -32004;
+export const ERR_INVALID_SIGNATURE = -32005;
+export const ERR_WITNESS_UNAVAILABLE = -32006;
 
 // ─── Proxy A (Initiator Side) ─────────────────────────────────────────────────
 
@@ -140,11 +157,13 @@ export class ProxyAGateway {
       toolName: p.name,
       toolSchemaHash: p._tool_schema_hash,
       mcpSessionId: p._mcp_session_id,
-      args: p.arguments,
+      args: p.name === "execute_payment" && p._payment ? p._payment : p.arguments,
       ttlSeconds: this.cfg.ttlSeconds,
       proxyKey: this.cfg.proxyKey,
       agentKey: this.cfg.agentKey,
       attestationRef: this.cfg.attestationRef,
+      mandateHash: p._mandate_hash,
+      payment: p._payment,
     });
 
     // 2. Send IntentEnvelope to Proxy B → get AcceptanceReceipt
@@ -153,7 +172,13 @@ export class ProxyAGateway {
       const resp = await fetch(`${this.cfg.proxyBEndpoint}/accept`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ intent: intentEnv, estimated_cost_usd: p._estimated_cost_usd }),
+        body: JSON.stringify({
+          intent: intentEnv,
+          estimated_cost_usd: p._estimated_cost_usd,
+          ...(p._mandate !== undefined ? { mandate: p._mandate } : {}),
+          ...(p._policy_mode !== undefined ? { policy_mode: p._policy_mode } : {}),
+          ...(p._settlement_scenario !== undefined ? { settlement_scenario: p._settlement_scenario } : {}),
+        }),
       });
       const body = await resp.json() as { acceptance?: AcceptanceReceipt; error?: string };
       if (!resp.ok || !body.acceptance) {
@@ -211,6 +236,7 @@ export class ProxyAGateway {
       status,
       outputData,
       proxyKey: this.cfg.proxyKey,
+      payment: p._payment,
     });
 
     // 5. Notify Proxy B of execution result and receive dual-signed receipt
@@ -327,13 +353,9 @@ export class ProxyBGateway {
       return { error, errorCode, denial };
     };
 
-    if (manualRejection) {
-      return deny(manualRejection.reason, manualRejection.errorCode);
-    }
-
-    // 1. TTL check
+    // 1. TTL check (never sign a denial receipt for unauthenticated/expired intents)
     if (!this.cfg.nonceRegistry.checkExpiry(intent.expires_at)) {
-      return deny("Intent envelope has expired", ERR_EXPIRED);
+      return { error: "Intent envelope has expired", errorCode: ERR_EXPIRED };
     }
 
     // 2. Anti-replay nonce check
@@ -343,22 +365,27 @@ export class ProxyBGateway {
       intent.expires_at
     );
     if (!consumed) {
-      return deny("Replay detected: nonce already seen", ERR_REPLAY);
+      return { error: "Replay detected: nonce already seen", errorCode: ERR_REPLAY };
     }
 
     // 3. Verify Proxy A signature
     const proxySig = intent.signatures.find((s) => s.role === "proxy");
     if (!proxySig) {
-      return deny("Missing proxy signature in intent", ERR_INVALID_SIGNATURE);
+      return { error: "Missing proxy signature in intent", errorCode: ERR_INVALID_SIGNATURE };
     }
     const pubKey = this.cfg.proxyAPublicKeys.get(proxySig.kid);
     if (!pubKey) {
-      return deny(`Unknown key id: ${proxySig.kid}`, ERR_INVALID_SIGNATURE);
+      return { error: `Unknown key id: ${proxySig.kid}`, errorCode: ERR_INVALID_SIGNATURE };
     }
     try {
       await verifySignature(intent as unknown as Record<string, unknown>, proxySig, pubKey);
     } catch (e) {
-      return deny(`Signature verification failed: ${e}`, ERR_INVALID_SIGNATURE);
+      return { error: `Signature verification failed: ${e}`, errorCode: ERR_INVALID_SIGNATURE };
+    }
+
+    // Policy / mandate rejection only after intent authenticity is verified
+    if (manualRejection) {
+      return deny(manualRejection.reason, manualRejection.errorCode);
     }
 
     // 4. Risk budget check (D4)

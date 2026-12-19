@@ -1,11 +1,12 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { generateKeyPair } from "./crypto.js";
+import { generateKeyPair, sha256Json } from "./crypto.js";
 import type { KeyPair } from "./crypto.js";
-import { buildAcceptanceReceipt, buildIntentEnvelope, buildExecutionEnvelope } from "./envelopes.js";
-import type { IntentEnvelope } from "./envelopes.js";
+import { buildAcceptanceReceipt, buildIntentEnvelope, buildExecutionEnvelope, buildMandateEnvelope } from "./envelopes.js";
+import type { ExecutionEnvelope, IntentEnvelope, MandateEnvelope, PaymentTerms } from "./envelopes.js";
 import { ProxyAGateway, ProxyBGateway } from "./trust-proxy.js";
 import type { McpToolCall, PublicKeySource } from "./trust-proxy.js";
 import { DegradedModeGate } from "./degraded-mode.js";
+import { KeyRegistry } from "./key-registry.js";
 import { NonceRegistry } from "./nonce-registry.js";
 import { RiskBudgetEngine, type AgentPolicy } from "./risk-budget.js";
 import { DAGLedger } from "./ledger.js";
@@ -533,5 +534,197 @@ describe("ProxyBGateway.handleExecution", () => {
     await gateway.handleExecution(execution); // trace_id metadata already cleaned up
 
     expect(spy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("ProxyBGateway signature check before manualRejection", () => {
+  it("does not sign a REJECTED AcceptanceReceipt for an unsigned/forged intent even when manualRejection is passed", async () => {
+    const proxyAKey = await generateKeyPair("did:workload:bank-a-proxy#key-1");
+    const proxyBKey = await generateKeyPair("did:workload:bank-b-proxy#key-1");
+    const rogueKey = await generateKeyPair("did:workload:rogue-proxy#key-1");
+    const keys = new KeyRegistry();
+    await keys.registerByKid(proxyAKey.kid, Buffer.from(proxyAKey.publicKey).toString("hex"));
+
+    const budgetEngine = new RiskBudgetEngine();
+    budgetEngine.registerPolicy({
+      did: "did:workload:bank-a-agent",
+      maxSingleActionUsd: 10000,
+      dailyBudgetUsd: 50000,
+      allowedTools: ["execute_payment"],
+    });
+
+    const proxyB = new ProxyBGateway({
+      proxyKey: proxyBKey,
+      proxyAPublicKeys: keys,
+      nonceRegistry: new NonceRegistry(),
+      budgetEngine,
+      ledger: new DAGLedger(),
+    });
+
+    const { envelope: forgedIntent } = await buildIntentEnvelope({
+      initiatorDid: "did:workload:bank-a-agent",
+      vcRef: "vc:1",
+      targetDid: "did:workload:bank-b-proxy",
+      mcpDeploymentId: "did:workload:bank-b-proxy",
+      toolName: "execute_payment",
+      toolSchemaHash: "h",
+      mcpSessionId: "s",
+      args: {},
+      proxyKey: rogueKey,
+    });
+
+    const res = await proxyB.handleIntent(forgedIntent, 100, { reason: "mandate mismatch", errorCode: -32001 });
+    expect(res.errorCode).toBe(-32005); // ERR_INVALID_SIGNATURE — rejected BEFORE manualRejection
+    expect(res.error).toMatch(/Unknown key/i);
+    expect(res.denial).toBeUndefined();
+  });
+
+  it("does not sign a REJECTED AcceptanceReceipt for expired or replayed intents when manualRejection is passed", async () => {
+    const proxyAKey = await generateKeyPair("did:workload:bank-a-proxy#key-1");
+    const proxyBKey = await generateKeyPair("did:workload:bank-b-proxy#key-1");
+    const keys = new KeyRegistry();
+    await keys.registerByKid(proxyAKey.kid, Buffer.from(proxyAKey.publicKey).toString("hex"));
+
+    const budgetEngine = new RiskBudgetEngine();
+    budgetEngine.registerPolicy({
+      did: "did:workload:bank-a-agent",
+      maxSingleActionUsd: 10000,
+      dailyBudgetUsd: 50000,
+      allowedTools: ["execute_payment"],
+    });
+
+    const proxyB = new ProxyBGateway({
+      proxyKey: proxyBKey,
+      proxyAPublicKeys: keys,
+      nonceRegistry: new NonceRegistry(),
+      budgetEngine,
+      ledger: new DAGLedger(),
+    });
+
+    const { envelope: expiredIntent } = await buildIntentEnvelope({
+      initiatorDid: "did:workload:bank-a-agent",
+      vcRef: "vc:1",
+      targetDid: "did:workload:bank-b-proxy",
+      mcpDeploymentId: "did:workload:bank-b-proxy",
+      toolName: "execute_payment",
+      toolSchemaHash: "h",
+      mcpSessionId: "s",
+      args: {},
+      ttlSeconds: -60,
+      proxyKey: proxyAKey,
+    });
+    const expiredRes = await proxyB.handleIntent(expiredIntent, 100, { reason: "mandate mismatch", errorCode: -32001 });
+    expect(expiredRes.errorCode).toBe(-32004); // ERR_EXPIRED
+    expect(expiredRes.denial).toBeUndefined();
+
+    const { envelope: validIntent } = await buildIntentEnvelope({
+      initiatorDid: "did:workload:bank-a-agent",
+      vcRef: "vc:1",
+      targetDid: "did:workload:bank-b-proxy",
+      mcpDeploymentId: "did:workload:bank-b-proxy",
+      toolName: "execute_payment",
+      toolSchemaHash: "h",
+      mcpSessionId: "s",
+      args: {},
+      proxyKey: proxyAKey,
+    });
+    const firstRes = await proxyB.handleIntent(validIntent, 100);
+    expect(firstRes.acceptance?.decision).toBe("ACCEPTED");
+
+    const replayRes = await proxyB.handleIntent(validIntent, 100, { reason: "mandate mismatch", errorCode: -32001 });
+    expect(replayRes.errorCode).toBe(-32003); // ERR_REPLAY
+    expect(replayRes.denial).toBeUndefined();
+  });
+});
+
+describe("ProxyAGateway mandate & payment protocol extensions", () => {
+  it("forwards _mandate_hash, _payment, _mandate, _policy_mode, and _settlement_scenario and sets args = _payment for execute_payment", async () => {
+    const proxyAKey = await generateKeyPair("did:workload:bank-a-proxy#key-1");
+    const proxyBKey = await generateKeyPair("did:workload:bank-b-proxy#key-1");
+    const principalKey = await generateKeyPair("did:principal:alice#key-1");
+
+    const payment: PaymentTerms = {
+      recipient: "Acme Corp",
+      account: "DE89370400440532013000",
+      amount_usd: 250.5,
+      currency: "USD",
+    };
+
+    const { envelope: mandate, mandateHash } = await buildMandateEnvelope({
+      principalDid: "did:principal:alice",
+      authorizedAgentDid: "did:workload:bank-a-agent",
+      scope: {
+        tool_name: "execute_payment",
+        recipient: payment.recipient,
+        account: payment.account,
+        max_amount_usd: 500,
+        currency: "USD",
+      },
+      principalKey,
+    });
+
+    let capturedAcceptBody: {
+      intent: IntentEnvelope;
+      estimated_cost_usd?: number;
+      mandate?: MandateEnvelope;
+      policy_mode?: string;
+      settlement_scenario?: string;
+    } | undefined;
+    let capturedExecutedBody: { execution: ExecutionEnvelope } | undefined;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, opts?: { body?: string }) => {
+        const u = String(url);
+        if (u.endsWith("/accept")) {
+          capturedAcceptBody = JSON.parse(opts!.body!);
+          const acceptance = await buildAcceptanceReceipt({
+            intentEnvelope: capturedAcceptBody!.intent,
+            policyEvalInput: { decision: "ACCEPTED" },
+            proxyKey: proxyBKey,
+          });
+          return jsonResponse({ acceptance });
+        }
+        if (u.endsWith("/executed")) {
+          capturedExecutedBody = JSON.parse(opts!.body!);
+          return jsonResponse({ execution: capturedExecutedBody!.execution });
+        }
+        throw new Error(`unexpected fetch to ${u}`);
+      })
+    );
+
+    const gateway = new ProxyAGateway({ proxyKey: proxyAKey, proxyBEndpoint: PROXY_B_URL });
+    const call: McpToolCall = {
+      jsonrpc: "2.0",
+      id: "pay-1",
+      method: "tools/call",
+      params: {
+        name: "execute_payment",
+        arguments: { wrapperOnly: true },
+        _initiator_did: "did:workload:bank-a-agent",
+        _vc_ref: "vc:test",
+        _mcp_deployment_id: "did:workload:bank-b-proxy",
+        _tool_schema_hash: "deadbeef",
+        _mcp_session_id: "sess-pay-1",
+        _estimated_cost_usd: 250.5,
+        _mandate_hash: mandateHash,
+        _payment: payment,
+        _mandate: mandate,
+        _policy_mode: "enforcement",
+        _settlement_scenario: "recipient_mismatch",
+      },
+    };
+
+    const result = await gateway.forwardToolCall(call, async () => ({ status: "settled" }));
+
+    expect(result.error).toBeUndefined();
+    expect(capturedAcceptBody).toBeDefined();
+    expect(capturedAcceptBody!.intent.mandate_hash).toBe(mandateHash);
+    expect(capturedAcceptBody!.intent.payment).toEqual(payment);
+    expect(capturedAcceptBody!.intent.payload.args_hash).toBe(sha256Json(payment));
+    expect(capturedAcceptBody!.mandate).toEqual(mandate);
+    expect(capturedAcceptBody!.policy_mode).toBe("enforcement");
+    expect(capturedAcceptBody!.settlement_scenario).toBe("recipient_mismatch");
+    expect(capturedExecutedBody?.execution.payment).toEqual(payment);
   });
 });
