@@ -1,10 +1,11 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
+import { mkdtempSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { randomUUID } from "crypto";
 import request from "supertest";
 import type { Express } from "express";
-import { generateKeyPair, buildAcceptanceReceipt } from "@trustagentai/a2a-core";
+import { generateKeyPair, buildAcceptanceReceipt, buildCoSignReceipt, signEnvelope } from "@trustagentai/a2a-core";
 import type { IntentEnvelope } from "@trustagentai/a2a-core";
 import { buildServer } from "./server.js";
 import { jsonResponse, installFetch } from "./test-fetch-mock.js";
@@ -19,6 +20,7 @@ async function freshApp(
     dbPath: join(tmpdir(), `bank-a-server-test-${randomUUID()}.db`),
     wormDbPath: join(tmpdir(), `bank-a-server-test-worm-${randomUUID()}.db`),
     keystorePath: join(tmpdir(), `bank-a-server-keystore-${randomUUID()}.json`),
+    principalKeystorePath: join(tmpdir(), `bank-a-server-principal-${randomUUID()}.json`),
     keystoreKek: KEK,
   });
   return app;
@@ -39,6 +41,7 @@ describe("buildServer content-KEK validation", () => {
         dbPath: join(tmpdir(), `bank-a-server-test-${randomUUID()}.db`),
         wormDbPath: join(tmpdir(), `bank-a-server-test-worm-${randomUUID()}.db`),
         keystorePath: join(tmpdir(), `bank-a-server-keystore-${randomUUID()}.json`),
+        principalKeystorePath: join(tmpdir(), `bank-a-server-principal-${randomUUID()}.json`),
         keystoreKek: KEK,
       })
     ).rejects.toThrow(/must be 64 hex characters/);
@@ -113,6 +116,7 @@ describe("POST /invoke", () => {
       dbPath: join(tmpdir(), `bank-a-server-test-${randomUUID()}.db`),
       wormDbPath: join(tmpdir(), `bank-a-server-test-worm-${randomUUID()}.db`),
       keystorePath: join(tmpdir(), `bank-a-server-keystore-${randomUUID()}.json`),
+      principalKeystorePath: join(tmpdir(), `bank-a-server-principal-${randomUUID()}.json`),
       keystoreKek: KEK,
     });
 
@@ -155,6 +159,7 @@ describe("POST /invoke", () => {
       dbPath: join(tmpdir(), `bank-a-server-test-${randomUUID()}.db`),
       wormDbPath: join(tmpdir(), `bank-a-server-test-worm-${randomUUID()}.db`),
       keystorePath: join(tmpdir(), `bank-a-server-keystore-${randomUUID()}.json`),
+      principalKeystorePath: join(tmpdir(), `bank-a-server-principal-${randomUUID()}.json`),
       keystoreKek: KEK,
     });
 
@@ -288,5 +293,210 @@ describe("POST /cross-check", () => {
     const intentDetail = res.body.details.find((d: any) => d.type === "INTENT");
     expect(intentDetail.match).toBe(false);
     expect(intentDetail.reason).toMatch(/Payload mismatch/);
+  });
+});
+
+describe("POST /payment-demo", () => {
+  const validMandate = {
+    recipient: "Acme Corp",
+    account: "ACC-A-001",
+    max_amount_usd: 4800,
+    currency: "USD",
+    ttl_seconds: 300,
+  };
+
+  async function buildDemoApp(
+    opts: { demoMode?: boolean; trustAgentUrl?: string } = {},
+    onFetch?: (url: string, body: any) => Response | Promise<Response> | undefined
+  ) {
+    const seen: Array<{ url: string; body: any }> = [];
+    const proxyBKey = await generateKeyPair("did:workload:bank-b-proxy#key-1");
+    const witnessKey = await generateKeyPair("did:workload:trustagent-cloud#key-1");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const u = String(url);
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        seen.push({ url: u, body });
+        const custom = await onFetch?.(u, body);
+        if (custom) return custom;
+        if (u.endsWith("/register-peer-key") || u.endsWith("/register-key") || u.endsWith("/evidence")) {
+          return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (u.endsWith("/accept")) {
+          const acceptance = await buildAcceptanceReceipt({
+            intentEnvelope: body.intent,
+            policyEvalInput: { decision: "ACCEPTED" },
+            proxyKey: proxyBKey,
+          });
+          return new Response(JSON.stringify({ acceptance }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (u.endsWith("/co-sign")) {
+          const receipt = await buildCoSignReceipt(body.intent, body.acceptance, witnessKey);
+          return new Response(JSON.stringify({ cosign_receipt: receipt }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        if (u.endsWith("/executed")) {
+          const sigB = await signEnvelope(body.execution, proxyBKey, "proxy");
+          return new Response(
+            JSON.stringify({ ok: true, execution: { ...body.execution, signatures: [...body.execution.signatures, sigB] } }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+      })
+    );
+
+    const dir = mkdtempSync(join(tmpdir(), "bank-a-demo-"));
+    const { app } = await buildServer({
+      dbPath: join(dir, "a.db"),
+      wormDbPath: join(dir, "worm.db"),
+      keystorePath: join(dir, "a.json"),
+      principalKeystorePath: join(dir, "principal.json"),
+      keystoreKek: "a".repeat(64),
+      trustAgentUrl: opts.trustAgentUrl,
+      proxyBUrl: "http://127.0.0.1:3002",
+      demoMode: opts.demoMode ?? true,
+    });
+    return { app, seen };
+  }
+
+  it("returns 403 when demoMode is false", async () => {
+    const { app } = await buildDemoApp({ demoMode: false, trustAgentUrl: "http://127.0.0.1:3003" });
+    const res = await request(app)
+      .post("/payment-demo")
+      .send({ mandate: validMandate, scenario: "honest", mode: "enforcement" })
+      .expect(403);
+    expect(res.body.error).toMatch(/DEMO_MODE/);
+  });
+
+  it("returns 400 for invalid mandate, ttl_seconds, scenario, mode, or empty body", async () => {
+    const { app } = await buildDemoApp({ trustAgentUrl: "http://127.0.0.1:3003" });
+    await request(app).post("/payment-demo").send({}).expect(400);
+    await request(app)
+      .post("/payment-demo")
+      .send({ mandate: { ...validMandate, max_amount_usd: -5 }, scenario: "honest", mode: "enforcement" })
+      .expect(400);
+    await request(app)
+      .post("/payment-demo")
+      .send({ mandate: { ...validMandate, ttl_seconds: 90000 }, scenario: "honest", mode: "enforcement" })
+      .expect(400);
+    await request(app)
+      .post("/payment-demo")
+      .send({ mandate: validMandate, scenario: "unknown_scenario", mode: "enforcement" })
+      .expect(400);
+    await request(app)
+      .post("/payment-demo")
+      .send({ mandate: validMandate, scenario: "honest", mode: "strict" })
+      .expect(400);
+  });
+
+  it("returns 503 when witness URL is missing, returns non-2xx, or is unreachable", async () => {
+    const missing = await buildDemoApp({ trustAgentUrl: undefined });
+    await request(missing.app)
+      .post("/payment-demo")
+      .send({ mandate: validMandate, scenario: "honest", mode: "enforcement" })
+      .expect(503);
+
+    const nonOk = await buildDemoApp({ trustAgentUrl: "http://127.0.0.1:3003" }, (url) => {
+      if (url.endsWith("/evidence")) {
+        return new Response(JSON.stringify({ error: "down" }), { status: 502 });
+      }
+      return undefined;
+    });
+    await request(nonOk.app)
+      .post("/payment-demo")
+      .send({ mandate: validMandate, scenario: "honest", mode: "enforcement" })
+      .expect(503);
+
+    const unreachable = await buildDemoApp({ trustAgentUrl: "http://127.0.0.1:3003" }, (url) => {
+      if (url.endsWith("/evidence")) {
+        throw new Error("ECONNREFUSED");
+      }
+      return undefined;
+    });
+    await request(unreachable.app)
+      .post("/payment-demo")
+      .send({ mandate: validMandate, scenario: "honest", mode: "enforcement" })
+      .expect(503);
+  });
+
+  it("registers principal key, posts signed MandateEnvelope, forwards metadata, and returns ACCEPTED/COMPLETED", async () => {
+    const { app, seen } = await buildDemoApp({ trustAgentUrl: "http://127.0.0.1:3003" });
+
+    const res = await request(app)
+      .post("/payment-demo")
+      .send({ mandate: validMandate, scenario: "bank_swap", mode: "enforcement" })
+      .expect(200);
+
+    expect(res.body.trace_id).toMatch(/^urn:uuid:/);
+    expect(res.body.mandate_hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(res.body.decision).toBe("ACCEPTED");
+    expect(res.body.status).toBe("COMPLETED");
+
+    expect(
+      seen.some(
+        (s) =>
+          s.url.endsWith("/register-peer-key") &&
+          s.body?.kid === "did:principal:bank-a-human#key-1" &&
+          s.body?.role === "principal"
+      )
+    ).toBe(true);
+    expect(
+      seen.some(
+        (s) =>
+          s.url.endsWith("/register-key") &&
+          s.body?.kid === "did:principal:bank-a-human#key-1" &&
+          s.body?.role === "principal"
+      )
+    ).toBe(true);
+
+    const evidenceCall = seen.find((s) => s.url.endsWith("/evidence"));
+    expect(evidenceCall?.body?.envelope?.envelope_type).toBe("MandateEnvelope");
+    expect(evidenceCall?.body?.envelope?.signatures?.[0]?.role).toBe("principal");
+
+    const acceptCall = seen.find((s) => s.url.endsWith("/accept"));
+    expect(acceptCall?.body?.settlement_scenario).toBe("bank_swap");
+    expect(acceptCall?.body?.policy_mode).toBe("enforcement");
+    expect(acceptCall?.body?.mandate?.envelope_type).toBe("MandateEnvelope");
+    expect(acceptCall?.body?.intent?.mandate_hash).toBe(res.body.mandate_hash);
+    expect(acceptCall?.body?.intent?.payment).toEqual({
+      recipient: "Acme Corp",
+      account: "ACC-A-001",
+      amount_usd: 4800,
+      currency: "USD",
+    });
+
+    const envelopes = (await request(app).get("/envelopes").expect(200)).body as Array<{ type: string }>;
+    expect(envelopes.map((e) => e.type).sort()).toEqual(["ACCEPTANCE", "COSIGN", "EXECUTION", "INTENT"]);
+  });
+
+  it("sends ACC-ROGUE-999 for agent_swap and returns REJECTED when Bank-B returns 400", async () => {
+    const { app, seen } = await buildDemoApp({ trustAgentUrl: "http://127.0.0.1:3003" }, (url) => {
+      if (url.endsWith("/accept")) {
+        return new Response(JSON.stringify({ error: "Mandate mismatch: account" }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return undefined;
+    });
+
+    const res = await request(app)
+      .post("/payment-demo")
+      .send({ mandate: validMandate, scenario: "agent_swap", mode: "enforcement" })
+      .expect(200);
+
+    expect(res.body.trace_id).toMatch(/^urn:uuid:/);
+    expect(res.body.mandate_hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(res.body.decision).toBe("REJECTED");
+    expect(res.body.status).toBe("REJECTED");
+
+    const acceptCall = seen.find((s) => s.url.endsWith("/accept"));
+    expect(acceptCall?.body?.intent?.payment?.account).toBe("ACC-ROGUE-999");
+    expect(acceptCall?.body?.settlement_scenario).toBe("agent_swap");
+
+    const envelopes = (await request(app).get("/envelopes").expect(200)).body as unknown[];
+    expect(envelopes).toEqual([]);
   });
 });

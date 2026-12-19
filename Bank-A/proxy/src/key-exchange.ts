@@ -1,3 +1,5 @@
+import type { SignerRole } from "@trustagentai/a2a-core";
+
 /**
  * Register this proxy's public key with a peer (Proxy B or the independent
  * witness) so they can verify our signatures. Best-effort with retries — the
@@ -9,14 +11,15 @@ async function registerWithPeer(
   label: string,
   kid: string,
   publicKeyHex: string,
-  retries: number
+  retries: number,
+  role?: SignerRole
 ): Promise<void> {
   for (let i = 0; i < retries; i++) {
     try {
       const res = await fetch(`${peerUrl}${registerPath}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ kid, publicKeyHex }),
+        body: JSON.stringify({ kid, publicKeyHex, ...(role ? { role } : {}) }),
       });
       if (res.ok) {
         console.log(`[key-exchange] registered with ${label} successfully`);
@@ -34,9 +37,10 @@ export function registerWithProxyB(
   proxyBUrl: string,
   kid: string,
   publicKeyHex: string,
-  retries = 25
+  retries = 25,
+  role?: SignerRole
 ): Promise<void> {
-  return registerWithPeer(proxyBUrl, "/register-peer-key", "Proxy B", kid, publicKeyHex, retries);
+  return registerWithPeer(proxyBUrl, "/register-peer-key", "Proxy B", kid, publicKeyHex, retries, role);
 }
 
 /**
@@ -49,7 +53,8 @@ export function registerWithWitness(
   witnessUrl: string,
   kid: string,
   publicKeyHex: string,
-  retries = 25
+  retries = 25,
+  role?: SignerRole
 ): Promise<void> {
-  return registerWithPeer(witnessUrl, "/register-key", "witness", kid, publicKeyHex, retries);
+  return registerWithPeer(witnessUrl, "/register-key", "witness", kid, publicKeyHex, retries, role);
 }

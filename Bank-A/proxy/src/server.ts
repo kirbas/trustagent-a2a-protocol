@@ -1,13 +1,17 @@
 import express from "express";
 import cors from "cors";
 import { createHash, randomUUID } from "crypto";
+import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 import {
   loadOrCreateKeyPair,
   ProxyAGateway,
   buildContentProvenanceReceipt,
+  buildMandateEnvelope,
+  validateMandateScope,
   buildWormRecord,
   canonicalBytes,
+  sha256,
   sha256Json,
   computeEnvelopeHash,
   DegradedModeGate,
@@ -40,6 +44,10 @@ const KEYSTORE_PATH = process.env.KEYSTORE_PATH ?? "/data/bank-a-keystore.json";
 const KEYSTORE_KEK = process.env.KEYSTORE_KEK;
 const INITIATOR_DID = "did:workload:bank-a-agent";
 const PROXY_KID = "did:workload:bank-a-proxy#key-1";
+const PRINCIPAL_DID = "did:principal:bank-a-human";
+const PRINCIPAL_KID = "did:principal:bank-a-human#key-1";
+const ALLOWED_DEMO_SCENARIOS = new Set(["honest", "agent_swap", "bank_swap", "sent_only", "no_confirmation"]);
+const ALLOWED_POLICY_MODES = new Set(["passive", "enforcement"]);
 const WORM_DB_PATH = process.env.WORM_DB_PATH ?? DB_PATH;
 
 /**
@@ -76,10 +84,23 @@ export interface ServerConfig {
   wormDbPath: string;
   keystorePath: string;
   keystoreKek: string;
+  principalKeystorePath?: string;
+  trustAgentUrl?: string;
+  proxyBUrl?: string;
+  demoMode?: boolean;
 }
 
 export async function buildServer(config: ServerConfig): Promise<{ app: express.Express }> {
   const proxyKey = await loadOrCreateKeyPair(PROXY_KID, config.keystorePath, config.keystoreKek);
+  // TODO(security): Subproject 1 demo co-locates principal key on Bank-A; production must move signing to client WebCrypto/passkey/HSM
+  const principalKey = await loadOrCreateKeyPair(
+    PRINCIPAL_KID,
+    config.principalKeystorePath ?? join(dirname(config.keystorePath), "principal-keystore.json"),
+    config.keystoreKek
+  );
+  const witnessUrl = config.trustAgentUrl ?? process.env.TRUSTAGENT_URL ?? TRUSTAGENT_URL;
+  const proxyBUrl = config.proxyBUrl ?? process.env.PROXY_B_URL ?? PROXY_B_URL;
+  const demoMode = config.demoMode ?? process.env.DEMO_MODE === "true";
 
   initDb(config.dbPath);
   initWormDb(config.wormDbPath);
@@ -113,8 +134,8 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
       const plaintext = canonicalBytes(value);
       const record = buildWormRecord(plaintext, wormHolders, wormEscrow);
       putContentBlob(record.contentHash, record);
-      if (TRUSTAGENT_URL) {
-        await fetch(`${TRUSTAGENT_URL}/blob/${record.contentHash}`, {
+      if (witnessUrl) {
+        await fetch(`${witnessUrl}/blob/${record.contentHash}`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -144,24 +165,27 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
 
   const proxyA = new ProxyAGateway({
     proxyKey,
-    proxyBEndpoint: PROXY_B_URL,
-    witnessEndpoint: TRUSTAGENT_URL,
+    proxyBEndpoint: proxyBUrl,
+    witnessEndpoint: witnessUrl,
     degradedMode: degradedModeGate,
     ttlSeconds: 60,
   });
 
   const publicKeyHex = Buffer.from(proxyKey.publicKey).toString("hex");
+  const principalPublicKeyHex = Buffer.from(principalKey.publicKey).toString("hex");
   try {
-    await registerWithProxyB(PROXY_B_URL, PROXY_KID, publicKeyHex);
+    await registerWithProxyB(proxyBUrl, PROXY_KID, publicKeyHex);
+    await registerWithProxyB(proxyBUrl, PRINCIPAL_KID, principalPublicKeyHex, undefined, "principal");
   } catch (e) {
     console.warn("[key-exchange] registration failed", e);
   }
 
   // Delta #3: register our key with the independent witness so it can verify
   // our Intent signature before co-signing (finality gate).
-  if (TRUSTAGENT_URL) {
+  if (witnessUrl) {
     try {
-      await registerWithWitness(TRUSTAGENT_URL, PROXY_KID, publicKeyHex);
+      await registerWithWitness(witnessUrl, PROXY_KID, publicKeyHex);
+      await registerWithWitness(witnessUrl, PRINCIPAL_KID, principalPublicKeyHex, undefined, "principal");
     } catch (e) {
       console.warn("[key-exchange] witness registration failed", e);
     }
@@ -214,7 +238,7 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
   // Delta #7: reconcile a degraded transaction by retrying the witness
   // co-sign once it's back. A no-op if already reconciled.
   app.post("/reconcile/:traceId", async (req, res) => {
-    if (!TRUSTAGENT_URL) {
+    if (!witnessUrl) {
       res.status(400).json({ error: "no witness configured" });
       return;
     }
@@ -233,7 +257,7 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
     try {
       const intent = JSON.parse(intentRow.raw_payload);
       const acceptance = JSON.parse(acceptanceRow.raw_payload);
-      const resp = await fetch(`${TRUSTAGENT_URL}/co-sign`, {
+      const resp = await fetch(`${witnessUrl}/co-sign`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ intent, acceptance }),
@@ -277,7 +301,7 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
 
     try {
       const localEnvelopes = getEnvelopesByTraceId(traceId) as Array<{ type: string; raw_payload: string; signature: string }>;
-      const response = await fetch(`${PROXY_B_URL}/envelopes-by-trace/${encodeURIComponent(traceId)}`);
+      const response = await fetch(`${proxyBUrl}/envelopes-by-trace/${encodeURIComponent(traceId)}`);
       if (!response.ok) {
         res.status(500).json({ error: `Proxy B returned ${response.status} for trace ${traceId}` });
         return;
@@ -285,7 +309,7 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
       const remoteEnvelopes = await response.json() as Array<{ type: string; raw_payload: string; signature: string }>;
 
       // Also verify anchor
-      const anchorResponse = await fetch(`${PROXY_B_URL}/verify-trace/${encodeURIComponent(traceId)}`);
+      const anchorResponse = await fetch(`${proxyBUrl}/verify-trace/${encodeURIComponent(traceId)}`);
       const anchorResult = await anchorResponse.json();
       const anchorValid = anchorResponse.ok && anchorResult.ok && anchorResult.allValid;
 
@@ -386,7 +410,7 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
 
       if (mcpResult.error?.message?.includes("Unknown key")) {
         console.log("[bank-a-proxy] key not recognized by Proxy B — re-registering and retrying");
-        await registerWithProxyB(PROXY_B_URL, PROXY_KID, publicKeyHex);
+        await registerWithProxyB(proxyBUrl, PROXY_KID, publicKeyHex);
         mcpResult = await proxyA.forwardToolCall(call, executor);
       }
 
@@ -467,6 +491,172 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
     } catch (err) {
       console.error("[invoke] error:", err);
       res.status(400).json({ error: String(err) });
+    }
+  });
+
+  // TODO(security): demo-only unauthenticated endpoint gated by DEMO_MODE=true
+  app.post("/payment-demo", async (req, res) => {
+    if (!demoMode) {
+      res.status(403).json({ error: "Payment demo requires DEMO_MODE=true" });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {}) as {
+      mandate?: Record<string, unknown>;
+      scenario?: unknown;
+      mode?: unknown;
+    };
+    const scenario = typeof body.scenario === "string" ? body.scenario : "";
+    const mode = typeof body.mode === "string" ? body.mode : "";
+    if (!ALLOWED_DEMO_SCENARIOS.has(scenario)) {
+      res.status(400).json({ error: "Invalid scenario" });
+      return;
+    }
+    if (!ALLOWED_POLICY_MODES.has(mode)) {
+      res.status(400).json({ error: "Invalid mode" });
+      return;
+    }
+    const policyMode = mode as "passive" | "enforcement";
+
+    const m = body.mandate;
+    if (!m || typeof m !== "object" || Array.isArray(m)) {
+      res.status(400).json({ error: "Invalid mandate: must be an object" });
+      return;
+    }
+    const ttlSeconds = m.ttl_seconds === undefined ? 300 : m.ttl_seconds;
+    if (typeof ttlSeconds !== "number" || !Number.isFinite(ttlSeconds) || ttlSeconds <= 0 || ttlSeconds > 86400) {
+      res.status(400).json({ error: "Invalid ttl_seconds: must be in (0, 86400]" });
+      return;
+    }
+
+    let scope;
+    let mandate;
+    let mandateHash;
+    try {
+      scope = validateMandateScope({
+        tool_name: "execute_payment",
+        recipient: m.recipient,
+        account: m.account,
+        max_amount_usd: m.max_amount_usd,
+        currency: m.currency ?? "USD",
+      });
+      ({ envelope: mandate, mandateHash } = await buildMandateEnvelope({
+        principalDid: PRINCIPAL_DID,
+        authorizedAgentDid: INITIATOR_DID,
+        scope,
+        ttlSeconds,
+        principalKey,
+      }));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Invalid mandate" });
+      return;
+    }
+
+    if (!witnessUrl) {
+      res.status(503).json({ error: "Independent witness unavailable" });
+      return;
+    }
+    try {
+      const evResp = await fetch(`${witnessUrl}/evidence`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ envelope: mandate }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!evResp.ok) {
+        res.status(503).json({ error: "Independent witness unavailable" });
+        return;
+      }
+    } catch {
+      res.status(503).json({ error: "Independent witness unavailable" });
+      return;
+    }
+
+    const agentPayment = {
+      recipient: scope.recipient,
+      account: scenario === "agent_swap" ? "ACC-ROGUE-999" : scope.account,
+      amount_usd: scope.max_amount_usd,
+      currency: scope.currency,
+    };
+
+    const call: McpToolCall = {
+      jsonrpc: "2.0",
+      id: randomUUID(),
+      method: "tools/call",
+      params: {
+        name: "execute_payment",
+        arguments: agentPayment,
+        _initiator_did: INITIATOR_DID,
+        _vc_ref: "vc:bank-a:compliance-cert-2026",
+        _mcp_deployment_id: "did:workload:bank-b-proxy",
+        _tool_schema_hash: sha256("execute_payment"),
+        _mcp_session_id: randomUUID(),
+        _estimated_cost_usd: agentPayment.amount_usd,
+        _mandate_hash: mandateHash,
+        _payment: agentPayment,
+        _mandate: mandate,
+        _policy_mode: policyMode,
+        _settlement_scenario: scenario,
+      },
+    };
+
+    try {
+      const mcpResult = await proxyA.forwardToolCall(call, async () => ({
+        settled_instruction: "dispatched",
+        payment: agentPayment,
+      }));
+      const ts = new Date().toISOString();
+      const decision = mcpResult.error ? "REJECTED" : "ACCEPTED";
+      const status = mcpResult.error ? "REJECTED" : "COMPLETED";
+      const traceId = mcpResult.error
+        ? (mcpResult.error.data as { traceId?: string } | undefined)?.traceId
+        : mcpResult.result?._a2a?.intent_envelope.trace_id;
+
+      if (!mcpResult.error && mcpResult.result?._a2a) {
+        const {
+          intent_envelope: intent,
+          acceptance_receipt: acceptance,
+          execution_envelope: execution,
+          cosign_receipt: cosign,
+          degraded_record: degraded,
+        } = mcpResult.result._a2a;
+        saveEnvelope(intent.trace_id + ":intent", "INTENT", intent.trace_id, intent, JSON.stringify(intent.signatures));
+        saveEnvelope(acceptance.trace_id + ":acceptance", "ACCEPTANCE", acceptance.trace_id, acceptance, JSON.stringify(acceptance.signatures));
+        saveEnvelope(execution.trace_id + ":execution", "EXECUTION", execution.trace_id, execution, JSON.stringify(execution.signatures));
+        if (cosign) {
+          saveEnvelope(cosign.trace_id + ":cosign", "COSIGN", cosign.trace_id, cosign, JSON.stringify(cosign.signatures));
+        }
+        if (degraded) {
+          saveEnvelope(degraded.trace_id + ":degraded", "DEGRADED", degraded.trace_id, degraded, DEGRADED_NO_SIGNATURE);
+        }
+        sseBus.broadcast("envelope", { type: "INTENT", traceId: intent.trace_id, tool: "execute_payment", cost: agentPayment.amount_usd, ts });
+        sseBus.broadcast("envelope", { type: "ACCEPTANCE", traceId: acceptance.trace_id, ts });
+        if (cosign) sseBus.broadcast("envelope", { type: "COSIGN", traceId: cosign.trace_id, ts });
+        if (degraded) sseBus.broadcast("envelope", { type: "DEGRADED", traceId: degraded.trace_id, ts });
+        sseBus.broadcast("envelope", { type: "EXECUTION", traceId: execution.trace_id, ts });
+      }
+
+      const thoughtText = `Payment demo ${scenario} (${policyMode}): ${decision}`;
+      saveThought("bank-a", thoughtText);
+      sseBus.broadcast("thought", { source: "bank-a", text: thoughtText, ts });
+      sseBus.broadcast("payment-demo-complete", {
+        traceId: traceId ?? null,
+        mandateHash,
+        scenario,
+        mode: policyMode,
+        decision,
+        ts,
+      });
+
+      res.json({
+        trace_id: traceId ?? null,
+        mandate_hash: mandateHash,
+        decision,
+        status,
+      });
+    } catch (err) {
+      console.error("[payment-demo] failed:", err);
+      res.status(500).json({ error: "Internal server error" });
     }
   });
 

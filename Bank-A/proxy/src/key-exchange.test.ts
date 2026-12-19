@@ -25,6 +25,17 @@ describe("registerWithProxyB", () => {
     expect(body).toEqual({ kid: "kid-1", publicKeyHex: "hex-1" });
   });
 
+  it("includes optional role when provided", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse(true));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      registerWithProxyB("http://proxy-b.test", "kid-p", "hex-p", 1, "principal")
+    ).resolves.toBeUndefined();
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(body).toEqual({ kid: "kid-p", publicKeyHex: "hex-p", role: "principal" });
+  });
+
   it("retries after a non-ok response and eventually succeeds", async () => {
     vi.useFakeTimers();
     const fetchMock = vi
@@ -77,6 +88,21 @@ describe("registerWithWitness", () => {
       "http://witness.test/register-key",
       expect.objectContaining({ method: "POST" })
     );
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ kid: "kid-1", publicKeyHex: "hex-1" });
+  });
+
+  it("includes optional role when provided", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse(true));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      registerWithWitness("http://witness.test", "kid-p", "hex-p", 1, "principal")
+    ).resolves.toBeUndefined();
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      kid: "kid-p",
+      publicKeyHex: "hex-p",
+      role: "principal",
+    });
   });
 
   it("throws after exhausting all retries", async () => {

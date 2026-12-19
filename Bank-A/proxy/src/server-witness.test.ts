@@ -43,6 +43,7 @@ async function freshApp(
     dbPath: join(tmpdir(), `bank-a-witness-test-${randomUUID()}.db`),
     wormDbPath: join(tmpdir(), `bank-a-witness-test-worm-${randomUUID()}.db`),
     keystorePath: join(tmpdir(), `bank-a-witness-keystore-${randomUUID()}.json`),
+    principalKeystorePath: join(tmpdir(), `bank-a-witness-principal-${randomUUID()}.json`),
     keystoreKek: KEK,
   });
   return app;
