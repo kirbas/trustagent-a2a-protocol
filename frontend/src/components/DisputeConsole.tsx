@@ -3,6 +3,7 @@ import { useEnvelopes } from "../hooks/useEnvelopes";
 import type { Envelope, DisputePack } from "../types";
 import { ForensicDetail } from "./ForensicDetail";
 import { EvidenceBundle } from "./EvidenceBundle";
+import { ReconcilePanel } from "./ReconcilePanel";
 
 import { getProxyUrl } from "../utils/urls";
 
@@ -586,9 +587,21 @@ function CrossCheckView({ resetToken }: { resetToken: number }) {
 
 // ── Main component ──────────────────────────────────────────────────────────
 
-export function DisputeConsole({ resetToken = 0 }: { resetToken?: number }) {
-  const [tab, setTab] = useState<"envelopes" | "dispute" | "anchor" | "cross_check">("envelopes");
+export function DisputeConsole({
+  resetToken = 0,
+  reconcileTraceId = null,
+}: {
+  resetToken?: number;
+  reconcileTraceId?: string | null;
+}) {
+  const [tab, setTab] = useState<"envelopes" | "dispute" | "anchor" | "cross_check" | "reconcile">("envelopes");
   const [nodeTab, setNodeTab] = useState<"bank-a" | "bank-b">("bank-a");
+
+  useEffect(() => {
+    if (reconcileTraceId) {
+      setTab("reconcile");
+    }
+  }, [reconcileTraceId]);
 
   const envA = useEnvelopes(PROXY_A, resetToken);
   const envB = useEnvelopes(PROXY_B, resetToken);
@@ -631,6 +644,7 @@ export function DisputeConsole({ resetToken = 0 }: { resetToken?: number }) {
             {tabBtn("Dispute Pack", tab === "dispute", () => setTab("dispute"))}
             {tabBtn("Verify Anchor", tab === "anchor", () => setTab("anchor"))}
             {tabBtn("Cross-Check", tab === "cross_check", () => setTab("cross_check"))}
+            {tabBtn("Reconcile", tab === "reconcile", () => setTab("reconcile"))}
           </div>
         </div>
 
@@ -671,6 +685,12 @@ export function DisputeConsole({ resetToken = 0 }: { resetToken?: number }) {
       {tab === "cross_check" && (
         <div style={{ flex: 1, overflow: "hidden" }}>
           <CrossCheckView resetToken={resetToken} />
+        </div>
+      )}
+
+      {tab === "reconcile" && (
+        <div style={{ flex: 1, overflow: "hidden" }}>
+          <ReconcilePanel traceId={reconcileTraceId} resetToken={resetToken} />
         </div>
       )}
     </div>

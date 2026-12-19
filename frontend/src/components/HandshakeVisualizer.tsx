@@ -1,7 +1,8 @@
 import { useMemo, useState, useEffect } from "react";
-import { useSSE } from "../hooks/useSSE";
+import { useSSE, WITNESS_URL } from "../hooks/useSSE";
 import type { HandshakeEvent, AnchorEvent } from "../types";
 import { HandshakeTutorial } from "./HandshakeTutorial";
+import { PaymentDemoPanel } from "./PaymentDemoPanel";
 import { getProxyUrl } from "../utils/urls";
 
 const PROXY_A = getProxyUrl(3001, import.meta.env.VITE_PROXY_A_URL);
@@ -70,9 +71,11 @@ function TraceIdRow({ traceId }: { traceId: string }) {
 export function HandshakeVisualizer({
   resetToken = 0,
   onReset,
+  onPaymentComplete,
 }: {
   resetToken?: number;
   onReset: () => void;
+  onPaymentComplete: (traceId: string) => void;
 }) {
   const [running, setRunning] = useState(false);
   const { eventsA, eventsB } = useSSE();
@@ -178,6 +181,7 @@ export function HandshakeVisualizer({
     await Promise.all([
       fetch(`${PROXY_A}/reset`, { method: "POST" }),
       fetch(`${PROXY_B}/reset`, { method: "POST" }),
+      fetch(`${WITNESS_URL}/reset`, { method: "POST" }).catch(() => {}),
     ]);
     setRunning(false);
     onReset();
@@ -232,6 +236,8 @@ export function HandshakeVisualizer({
           ↺ Clear messages and restart demo
         </button>
       </div>
+
+      <PaymentDemoPanel onPaymentComplete={onPaymentComplete} />
 
       <div style={{ flex: 1, overflowY: "auto", padding: "12px", position: "relative" }}>
         {traces.length === 0 ? (

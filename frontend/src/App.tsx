@@ -22,7 +22,17 @@ function ConnectionBadge({ label, status }: { label: string; status: string }) {
   );
 }
 
-function MainLayout({ resetToken, onReset }: { resetToken: number; onReset: () => void }) {
+function MainLayout({
+  resetToken,
+  onReset,
+  reconcileTraceId,
+  onPaymentComplete,
+}: {
+  resetToken: number;
+  onReset: () => void;
+  reconcileTraceId: string | null;
+  onPaymentComplete: (traceId: string) => void;
+}) {
   const { health } = useSSE();
   return (
     <div style={{
@@ -60,12 +70,12 @@ function MainLayout({ resetToken, onReset }: { resetToken: number; onReset: () =
       </div>
       <div style={{ ...panelStyle, borderRight: "1px solid #222" }}>
         <ErrorBoundary label="Handshake Visualizer Error">
-          <HandshakeVisualizer resetToken={resetToken} onReset={onReset} />
+          <HandshakeVisualizer resetToken={resetToken} onReset={onReset} onPaymentComplete={onPaymentComplete} />
         </ErrorBoundary>
       </div>
       <div style={panelStyle}>
         <ErrorBoundary label="Dispute Console Offline">
-          <DisputeConsole resetToken={resetToken} />
+          <DisputeConsole resetToken={resetToken} reconcileTraceId={reconcileTraceId} />
         </ErrorBoundary>
       </div>
     </div>
@@ -74,11 +84,20 @@ function MainLayout({ resetToken, onReset }: { resetToken: number; onReset: () =
 
 export function App() {
   const [resetToken, setResetToken] = useState(0);
-  const handleReset = () => setResetToken((t) => t + 1);
+  const [reconcileTraceId, setReconcileTraceId] = useState<string | null>(null);
+  const handleReset = () => {
+    setReconcileTraceId(null);
+    setResetToken((t) => t + 1);
+  };
 
   return (
     <SSEProvider resetToken={resetToken}>
-      <MainLayout resetToken={resetToken} onReset={handleReset} />
+      <MainLayout
+        resetToken={resetToken}
+        onReset={handleReset}
+        reconcileTraceId={reconcileTraceId}
+        onPaymentComplete={setReconcileTraceId}
+      />
     </SSEProvider>
   );
 }

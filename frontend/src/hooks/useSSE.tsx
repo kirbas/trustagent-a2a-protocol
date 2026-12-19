@@ -18,6 +18,8 @@ const SSEContext = createContext<SSEContextType | null>(null);
 
 const PROXY_A = getProxyUrl(3001, import.meta.env.VITE_PROXY_A_URL);
 const PROXY_B = getProxyUrl(3002, import.meta.env.VITE_PROXY_B_URL);
+export const WITNESS_URL = getProxyUrl(3003, import.meta.env.VITE_WITNESS_URL);
+export const EXTERNAL_BANK_URL = getProxyUrl(3004, import.meta.env.VITE_EXTERNAL_BANK_URL);
 const AGENT_A = getProxyUrl(4001);
 const AGENT_B = getProxyUrl(4002);
 const ANCHOR  = getProxyUrl(5001);
@@ -48,6 +50,8 @@ export function SSEProvider({ children, resetToken = 0 }: { children: React.Reac
     "Bank-A Agent": "connecting",
     "Bank-B Agent": "connecting",
     "Bank-B Anchor": "connecting",
+    "Witness Cloud": "connecting",
+    "External Bank": "connecting",
   });
   const [systemPhase, setSystemPhase] = useState<SystemPhase>("IDLE");
 
@@ -70,14 +74,17 @@ export function SSEProvider({ children, resetToken = 0 }: { children: React.Reac
         } catch { return "error"; }
       };
 
-      const [hA, hB, hAgA, hAgB, hAnc] = await Promise.all([
+      const [hA, hB, hAgA, hAgB, hAnc, hWit, hExt] = await Promise.all([
         check(PROXY_A), check(PROXY_B), check(AGENT_A), check(AGENT_B), check(ANCHOR),
+        check(WITNESS_URL), check(EXTERNAL_BANK_URL),
       ]);
 
       setHealth({
         "Bank-A Proxy": hA as Status, "Bank-B Proxy": hB as Status,
         "Bank-A Agent": hAgA as Status, "Bank-B Agent": hAgB as Status,
         "Bank-B Anchor": hAnc as Status,
+        "Witness Cloud": hWit as Status,
+        "External Bank": hExt as Status,
       });
       setStatusA(hA as Status);
       setStatusB(hB as Status);
