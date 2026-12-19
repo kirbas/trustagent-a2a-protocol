@@ -522,7 +522,7 @@ describe("Mandate enforcement & hardened /executed", () => {
       principalKey,
     });
 
-    return { app, calls, proxyAKey, mandate, mandateHash };
+    return { app, calls, proxyAKey, principalKey, mandate, mandateHash };
   }
 
   async function makePaymentIntent(proxyAKey: Awaited<ReturnType<typeof generateKeyPair>>, mandateHash: string, payment = honestPay) {
@@ -799,5 +799,107 @@ describe("Mandate enforcement & hardened /executed", () => {
     });
     const res = await request(app).post("/executed").send({ execution: exec }).expect(200);
     expect(res.body.execution.signatures).toHaveLength(2);
+  });
+
+  it("rejects intents signed by a principal-role key or a revoked proxy key on /accept", async () => {
+    const { app, principalKey, mandate, mandateHash } = await setupMandateApp({ demoMode: true });
+    const principalSigned = await makePaymentIntent(principalKey, mandateHash, honestPay);
+    const prinRes = await request(app)
+      .post("/accept")
+      .send({ intent: principalSigned, estimated_cost_usd: 4800, mandate, policy_mode: "enforcement" })
+      .expect(400);
+    expect(prinRes.body.acceptance).toBeUndefined();
+
+    // Register a fresh proxy key, revoke it, and confirm /accept rejects it.
+    const revokedApp = await setupMandateApp({ demoMode: true });
+    const revokedAt = new Date().toISOString();
+    const endorsement = await signEnvelope(
+      { did: "did:workload:bank-a-proxy", revoke_kid: revokedApp.proxyAKey.kid, timestamp: revokedAt },
+      revokedApp.proxyAKey,
+      "proxy"
+    );
+    await request(revokedApp.app)
+      .post("/revoke-peer-key")
+      .send({ kid: revokedApp.proxyAKey.kid, endorsement, timestamp: revokedAt })
+      .expect(200);
+    const revokedIntent = await makePaymentIntent(revokedApp.proxyAKey, revokedApp.mandateHash, honestPay);
+    const revRes = await request(revokedApp.app)
+      .post("/accept")
+      .send({ intent: revokedIntent, estimated_cost_usd: 4800, mandate: revokedApp.mandate, policy_mode: "enforcement" })
+      .expect(400);
+    expect(revRes.body.acceptance).toBeUndefined();
+  });
+
+  it("rejects duplicate trace_id on /accept without overwriting accepted handshake and prevents concurrent mandate_hash race", async () => {
+    const { app, proxyAKey, mandate, mandateHash } = await setupMandateApp({ demoMode: true });
+    const first = await makePaymentIntent(proxyAKey, mandateHash, honestPay);
+    const second = await makePaymentIntent(proxyAKey, mandateHash, honestPay);
+
+    const [r1, r2] = await Promise.all([
+      request(app).post("/accept").send({ intent: first, estimated_cost_usd: 4800, mandate, policy_mode: "enforcement" }),
+      request(app).post("/accept").send({ intent: second, estimated_cost_usd: 4800, mandate, policy_mode: "enforcement" }),
+    ]);
+    const statuses = [r1.status, r2.status].sort();
+    expect(statuses).toEqual([200, 400]);
+    const failed = r1.status === 400 ? r1 : r2;
+    expect(failed.body.error).toMatch(/MANDATE_REPLAYED/);
+
+    // Duplicate trace_id with a different nonce must return 409 and preserve original handshake.
+    const winner = r1.status === 200 ? { intent: first, acceptance: r1.body.acceptance } : { intent: second, acceptance: r2.body.acceptance };
+    const { envelope: dupTraceBase } = await buildIntentEnvelope({
+      initiatorDid: BANK_A_DID,
+      vcRef: "vc:1",
+      targetDid: "did:workload:bank-b-proxy",
+      mcpDeploymentId: "did:workload:bank-b-proxy",
+      toolName: "execute_payment",
+      toolSchemaHash: "h",
+      mcpSessionId: "s",
+      args: honestPay,
+      proxyKey: proxyAKey,
+      mandateHash,
+      payment: honestPay,
+    });
+    const dupTraceIntent: any = { ...dupTraceBase, trace_id: winner.intent.trace_id, signatures: [] };
+    dupTraceIntent.signatures.push(await signEnvelope(dupTraceIntent, proxyAKey, "proxy"));
+    await request(app)
+      .post("/accept")
+      .send({ intent: dupTraceIntent, estimated_cost_usd: 4800, mandate, policy_mode: "enforcement" })
+      .expect(409);
+
+    // Original accepted handshake remains valid for /executed.
+    const exec = await buildExecutionEnvelope({
+      intentEnvelope: winner.intent,
+      acceptanceReceipt: winner.acceptance,
+      status: "COMPLETED",
+      outputData: { ok: true },
+      proxyKey: proxyAKey,
+      payment: honestPay,
+    });
+    await request(app).post("/executed").send({ execution: exec }).expect(200);
+  });
+
+  it("rejects /executed with extra unverified signatures (signatures.length !== 1) without calling /settle", async () => {
+    const { app, calls, proxyAKey, mandate, mandateHash } = await setupMandateApp({ demoMode: true });
+    const intent = await makePaymentIntent(proxyAKey, mandateHash, honestPay);
+    const acc = await request(app)
+      .post("/accept")
+      .send({ intent, estimated_cost_usd: 4800, mandate, policy_mode: "enforcement" })
+      .expect(200);
+
+    const exec = await buildExecutionEnvelope({
+      intentEnvelope: intent,
+      acceptanceReceipt: acc.body.acceptance,
+      status: "COMPLETED",
+      outputData: { ok: true },
+      proxyKey: proxyAKey,
+      payment: honestPay,
+    });
+    const impostor = await generateKeyPair("did:workload:attacker#key-1");
+    const extraSig = await signEnvelope(exec as unknown as Record<string, unknown>, impostor, "proxy");
+    const multiSigExec = { ...exec, signatures: [...exec.signatures, extraSig] };
+
+    await request(app).post("/executed").send({ execution: multiSigExec }).expect(400);
+    expect(calls.some((c) => c.url.endsWith("/settle"))).toBe(false);
+    expect(calls.some((c) => c.url.endsWith("/evidence") && c.body?.envelope?.envelope_type === "ExecutionEnvelope")).toBe(false);
   });
 });

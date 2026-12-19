@@ -123,7 +123,10 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
   const demoMode = config.demoMode ?? process.env.DEMO_MODE === "true";
 
   const proxyAPublicKeys = new KeyRegistry();
-  initProxyB(proxyKey, proxyAPublicKeys);
+  const activeProxyKeys: PublicKeySource = {
+    get: (kid) => proxyAPublicKeys.resolveActiveByKid(kid, new Date().toISOString(), "proxy"),
+  };
+  initProxyB(proxyKey, activeProxyKeys);
 
   // Delta #3: register our key with the independent witness so it can verify
   // our Acceptance signature before co-signing. Best-effort in the background.
@@ -140,6 +143,7 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
     { intent: IntentEnvelope; acceptance: AcceptanceReceipt; settlementScenario: string; executed: boolean }
   >();
   const consumedMandates = new Map<string, string>();
+  const inFlightMandates = new Set<string>();
 
   async function postWitnessEvidence(envelope: unknown): Promise<void> {
     if (!witnessUrl) return;
@@ -279,7 +283,8 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
     pendingAnchorTraces.clear();
     acceptedHandshakes.clear();
     consumedMandates.clear();
-    initProxyB(proxyKey, proxyAPublicKeys);
+    inFlightMandates.clear();
+    initProxyB(proxyKey, activeProxyKeys);
     clearEnvelopes();
     sseBus.broadcast("demo-reset", { ts: new Date().toISOString() });
     console.log("[bank-b-proxy] state reset");
@@ -328,10 +333,20 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
       return;
     }
 
+    let reservedMandateHash: string | undefined;
     try {
       const ts = new Date().toISOString();
       const tool = intent.target?.tool_name;
       const traceId = intent.trace_id;
+      const mandateHash =
+        typeof intent.mandate_hash === "string" && intent.mandate_hash.length > 0
+          ? intent.mandate_hash
+          : undefined;
+
+      if (acceptedHandshakes.has(traceId)) {
+        res.status(409).json({ error: "Duplicate trace_id: handshake already accepted" });
+        return;
+      }
 
       // TODO(security): caller-supplied policy_mode and settlement_scenario overrides are demo-only (DEMO_MODE=true).
       const effectivePolicyMode: "passive" | "enforcement" =
@@ -343,18 +358,24 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
 
       let manualRejection: { reason: string; errorCode: number } | undefined;
       if (mandate !== undefined) {
-        const evalRes = await evaluateMandatePolicy(
-          mandate,
-          intent,
-          (kid, at, role) => proxyAPublicKeys.resolveActiveByKid(kid, at, role),
-          ts
-        );
-        let failureReason: string | undefined = evalRes.valid ? undefined : evalRes.summary;
-        if (!failureReason && typeof intent.mandate_hash === "string") {
-          const existingTrace = consumedMandates.get(intent.mandate_hash);
-          if (existingTrace && existingTrace !== traceId) {
+        let failureReason: string | undefined;
+        if (effectivePolicyMode === "enforcement" && mandateHash) {
+          const existingTrace = consumedMandates.get(mandateHash);
+          if ((existingTrace && existingTrace !== traceId) || inFlightMandates.has(mandateHash)) {
             failureReason = "MANDATE_REPLAYED: mandate_hash already consumed by another trace";
+          } else {
+            inFlightMandates.add(mandateHash);
+            reservedMandateHash = mandateHash;
           }
+        }
+        if (!failureReason) {
+          const evalRes = await evaluateMandatePolicy(
+            mandate,
+            intent,
+            (kid, at, role) => proxyAPublicKeys.resolveActiveByKid(kid, at, role),
+            ts
+          );
+          if (!evalRes.valid) failureReason = evalRes.summary;
         }
         if (effectivePolicyMode === "enforcement" && failureReason) {
           manualRejection = { reason: failureReason, errorCode: -32001 };
@@ -413,14 +434,27 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
         return;
       }
 
+      // Synchronous post-await re-checks prevent handshake overwrite and mandate TOCTOU races.
+      if (acceptedHandshakes.has(traceId)) {
+        res.status(409).json({ error: "Duplicate trace_id: handshake already accepted" });
+        return;
+      }
+      if (mandate !== undefined && effectivePolicyMode === "enforcement" && mandateHash) {
+        const existingTrace = consumedMandates.get(mandateHash);
+        if (existingTrace && existingTrace !== traceId) {
+          res.status(409).json({ error: "MANDATE_REPLAYED: mandate_hash already consumed by another trace" });
+          return;
+        }
+      }
+
       acceptedHandshakes.set(traceId, {
         intent,
         acceptance: result.acceptance,
         settlementScenario: effectiveScenario,
         executed: false,
       });
-      if (typeof intent.mandate_hash === "string" && !consumedMandates.has(intent.mandate_hash)) {
-        consumedMandates.set(intent.mandate_hash, traceId);
+      if (mandateHash && !consumedMandates.has(mandateHash)) {
+        consumedMandates.set(mandateHash, traceId);
       }
 
       saveEnvelope(traceId + ":intent", "INTENT", traceId, intent, JSON.stringify(intent.signatures));
@@ -438,6 +472,8 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
     } catch (err) {
       console.error("[bank-b-proxy] /accept failed:", err);
       res.status(500).json({ error: "Internal server error" });
+    } finally {
+      if (reservedMandateHash) inFlightMandates.delete(reservedMandateHash);
     }
   });
 
@@ -547,7 +583,8 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
       typeof execution.trace_id !== "string" ||
       typeof execution.intent_hash !== "string" ||
       typeof execution.acceptance_hash !== "string" ||
-      !Array.isArray(execution.signatures)
+      !Array.isArray(execution.signatures) ||
+      execution.signatures.length !== 1
     ) {
       res.status(400).json({ error: "Invalid execution envelope" });
       return;
