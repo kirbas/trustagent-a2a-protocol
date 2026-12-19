@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { mkdtempSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { randomUUID } from "crypto";
@@ -6,8 +7,14 @@ import request from "supertest";
 import type { Express } from "express";
 import {
   generateKeyPair,
+  buildMandateEnvelope,
   buildIntentEnvelope,
   buildAcceptanceReceipt,
+  buildCoSignReceipt,
+  buildExecutionEnvelope,
+  buildExternalConfirmationEnvelope,
+  buildRotationAttestation,
+  signRotation,
   signEnvelope,
 } from "@trustagentai/a2a-core";
 import type { KeyPair } from "@trustagentai/a2a-core";
@@ -179,7 +186,7 @@ describe("POST /co-sign", () => {
 
     const res = await request(app).post("/co-sign").send({ intent, acceptance }).expect(200);
     expect(res.body.cosign_receipt).toBeDefined();
-    expect(res.body.seq).toBe(0);
+    expect(res.body.seq).toBe(2);
     expect(res.body.idempotent).toBe(false);
   });
 
@@ -253,8 +260,18 @@ describe("PUT/GET /blob/:contentHash", () => {
 });
 
 describe("POST /reset", () => {
-  it("clears the co-sign chain and blob store", async () => {
+  it("returns 403 when demoMode is false (default)", async () => {
     const { app } = await freshApp();
+    await request(app).post("/reset").expect(403);
+  });
+
+  it("clears the co-sign chain and blob store when demoMode is true", async () => {
+    const { app } = await buildServer({
+      dbPath: join(tmpdir(), `cloud-server-test-${randomUUID()}.db`),
+      keystorePath: join(tmpdir(), `cloud-server-keystore-${randomUUID()}.json`),
+      keystoreKek: KEK,
+      demoMode: true,
+    });
     const { intent, acceptance } = await registeredHandshake(app);
     await request(app).post("/co-sign").send({ intent, acceptance }).expect(200);
     await request(app)
@@ -266,5 +283,225 @@ describe("POST /reset", () => {
 
     await request(app).get("/blob/hash1").expect(404);
     expect((await request(app).get("/verify-chain").expect(200)).body.valid).toBe(true);
+  });
+});
+
+describe("evidence ingestion, reconciliation & durable keys", () => {
+  it("ingests full chain, blocks forgeries/conflicts, survives restart, preserves keys on reset, and returns MATCH", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "witness-rec-"));
+    const cfg = {
+      dbPath: join(dir, "w.db"),
+      keystorePath: join(dir, "w.json"),
+      keystoreKek: "c".repeat(64),
+      trustedExternalExecutorDids: ["did:bank:external-clearing"],
+      demoMode: true,
+    };
+    const { app, witnessKey } = await buildServer(cfg);
+
+    const principalKey = await generateKeyPair("did:principal:bank-a-human#key-1");
+    const proxyAKey = await generateKeyPair("did:workload:bank-a-proxy#key-1");
+    const proxyBKey = await generateKeyPair("did:workload:bank-b-proxy#key-1");
+    const extKey = await generateKeyPair("did:bank:external-clearing#key-1");
+
+    await request(app).post("/register-key").send({ kid: principalKey.kid, publicKeyHex: Buffer.from(principalKey.publicKey).toString("hex"), role: "principal" }).expect(200);
+    await request(app).post("/register-key").send({ kid: proxyAKey.kid, publicKeyHex: Buffer.from(proxyAKey.publicKey).toString("hex"), role: "proxy" }).expect(200);
+    await request(app).post("/register-key").send({ kid: proxyBKey.kid, publicKeyHex: Buffer.from(proxyBKey.publicKey).toString("hex"), role: "proxy" }).expect(200);
+    await request(app).post("/register-key").send({ kid: extKey.kid, publicKeyHex: Buffer.from(extKey.publicKey).toString("hex"), role: "external_executor" }).expect(200);
+
+    await request(app).post("/evidence").send({}).expect(400);
+    await request(app).get("/reconcile-report/does-not-exist").expect(404);
+
+    const scope = { tool_name: "execute_payment", recipient: "Acme Corp", account: "ACC-A-001", max_amount_usd: 4800, currency: "USD" };
+    const payment = { recipient: "Acme Corp", account: "ACC-A-001", amount_usd: 4800, currency: "USD" };
+    const { envelope: mandate, mandateHash } = await buildMandateEnvelope({
+      principalDid: "did:principal:bank-a-human", authorizedAgentDid: "did:workload:bank-a-agent",
+      scope, ttlSeconds: 300, principalKey,
+    });
+    await request(app).post("/evidence").send({ envelope: mandate }).expect(200);
+    // MANDATE rows must not appear under trace lookup when trace_id === mandateHash
+    await request(app).get(`/reconcile-report/${encodeURIComponent(mandateHash)}`).expect(404);
+
+    const { envelope: intent } = await buildIntentEnvelope({
+      initiatorDid: "did:workload:bank-a-agent", vcRef: "vc:1", targetDid: "did:workload:bank-b-proxy",
+      mcpDeploymentId: "did:workload:bank-b-proxy", toolName: "execute_payment",
+      toolSchemaHash: "h", mcpSessionId: "s", args: payment, proxyKey: proxyAKey, mandateHash, payment,
+    });
+    const acceptance = await buildAcceptanceReceipt({ intentEnvelope: intent, policyEvalInput: { decision: "ACCEPTED" }, proxyKey: proxyBKey });
+
+    // CoSignReceipt cannot be submitted via /evidence
+    const forgedCosign = await buildCoSignReceipt(intent, acceptance, witnessKey);
+    await request(app).post("/evidence").send({ envelope: forgedCosign }).expect(400);
+
+    await request(app).post("/co-sign").send({ intent, acceptance }).expect(200);
+    // Idempotent replay succeeds; conflicting co-sign returns 409
+    const idemCoSign = await request(app).post("/co-sign").send({ intent, acceptance }).expect(200);
+    expect(idemCoSign.body.idempotent).toBe(true);
+    const altAcceptance = await buildAcceptanceReceipt({ intentEnvelope: intent, policyEvalInput: { decision: "ACCEPTED", note: "other" }, proxyKey: proxyBKey });
+    await request(app).post("/co-sign").send({ intent, acceptance: altAcceptance }).expect(409);
+
+    // Single-signed execution must be rejected (403)
+    const execA = await buildExecutionEnvelope({ intentEnvelope: intent, acceptanceReceipt: acceptance, status: "COMPLETED", outputData: { ok: true }, proxyKey: proxyAKey, payment });
+    await request(app).post("/evidence").send({ envelope: execA }).expect(403);
+
+    // Dual-signed execution succeeds
+    const sigB = await signEnvelope(execA as unknown as Record<string, unknown>, proxyBKey, "proxy");
+    const dualExec = { ...execA, signatures: [...execA.signatures, sigB] };
+    await request(app).post("/evidence").send({ envelope: dualExec }).expect(200);
+
+    // Bank-B forging ExternalConfirmationEnvelope must be rejected (403)
+    const forgedExt = await buildExternalConfirmationEnvelope({
+      traceId: intent.trace_id, executorDid: "did:bank:external-clearing", externalRef: "F",
+      settlementStatus: "CREDITED", settled: payment, executorKey: proxyBKey,
+    });
+    await request(app).post("/evidence").send({ envelope: forgedExt }).expect(403);
+
+    // Genuine external bank confirmation succeeds; idempotent replay returns 200; conflicting overwrite returns 409
+    const realExt = await buildExternalConfirmationEnvelope({
+      traceId: intent.trace_id, executorDid: "did:bank:external-clearing", externalRef: "CLR-1",
+      settlementStatus: "CREDITED", settled: payment, executorKey: extKey,
+    });
+    await request(app).post("/evidence").send({ envelope: realExt }).expect(200);
+    const dupExt = await request(app).post("/evidence").send({ envelope: realExt }).expect(200);
+    expect(dupExt.body.idempotent).toBe(true);
+    const swappedExt = await buildExternalConfirmationEnvelope({
+      traceId: intent.trace_id, executorDid: "did:bank:external-clearing", externalRef: "CLR-2",
+      settlementStatus: "CREDITED", settled: { ...payment, account: "ACC-EVIL" }, executorKey: extKey,
+    });
+    await request(app).post("/evidence").send({ envelope: swappedExt }).expect(409);
+
+    const rep = await request(app).get(`/reconcile-report/${encodeURIComponent(intent.trace_id)}`).expect(200);
+    expect(rep.body.verdict).toBe("MATCH");
+    const chain = await request(app).get("/verify-chain").expect(200);
+    expect(chain.body.valid).toBe(true);
+
+    // Restart witness on same DB — durable key_epochs keeps reconciliation MATCH
+    const { app: restartedApp } = await buildServer(cfg);
+    const rep2 = await request(restartedApp).get(`/reconcile-report/${encodeURIComponent(intent.trace_id)}`).expect(200);
+    expect(rep2.body.verdict).toBe("MATCH");
+
+    // Reset with demoMode clears cosigns while preserving registered keys
+    await request(restartedApp).post("/reset").expect(200);
+    await request(restartedApp).get(`/reconcile-report/${encodeURIComponent(intent.trace_id)}`).expect(404);
+    const historyAfterReset = await request(restartedApp).get(`/key-history/${encodeURIComponent(proxyAKey.kid)}`).expect(200);
+    expect(historyAfterReset.body).toHaveLength(1);
+    await request(restartedApp).post("/evidence").send({ envelope: mandate }).expect(200);
+  });
+
+  it("enforces role validation, revoked-key rotation blocking, and ±5m attestation skew", async () => {
+    const { app } = await freshApp();
+    const k1 = await generateKeyPair("did:workload:bank-a-proxy#key-1");
+    const k2 = await generateKeyPair("did:workload:bank-a-proxy#key-2");
+    const hex1 = Buffer.from(k1.publicKey).toString("hex");
+    const hex2 = Buffer.from(k2.publicKey).toString("hex");
+
+    await request(app).post("/register-key").send({ kid: k1.kid, publicKeyHex: hex1, role: "invalid_role" }).expect(400);
+    await request(app).post("/register-key").send({ kid: k1.kid, publicKeyHex: hex1, role: "proxy" }).expect(200);
+
+    // Stale rotation attestation timestamp rejected (400)
+    const staleTs = new Date(Date.now() - 10 * 60_000).toISOString();
+    const staleEndorsement = await signRotation(buildRotationAttestation("did:workload:bank-a-proxy", k2.kid, hex2, staleTs), k1);
+    await request(app).post("/register-key").send({ kid: k2.kid, publicKeyHex: hex2, endorsement: staleEndorsement, timestamp: staleTs }).expect(400);
+
+    // Revoke k1, then verify rotating k2 returns 403
+    const revokeTs = new Date().toISOString();
+    const revokeEndorsement = await signEnvelope({ did: "did:workload:bank-a-proxy", revoke_kid: k1.kid, timestamp: revokeTs }, k1, "proxy");
+    await request(app).post("/revoke-key").send({ kid: k1.kid, endorsement: revokeEndorsement, timestamp: revokeTs }).expect(200);
+
+    const rotTs = new Date().toISOString();
+    const rotEndorsement = await signRotation(buildRotationAttestation("did:workload:bank-a-proxy", k2.kid, hex2, rotTs), k1);
+    await request(app).post("/register-key").send({ kid: k2.kid, publicKeyHex: hex2, endorsement: rotEndorsement, timestamp: rotTs }).expect(403);
+  });
+
+  it("rejects untrusted external executor, wrong acceptance signer, invalid evidence payloads, and conflicting pre-ingested intent", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "witness-edge-"));
+    const { app } = await buildServer({
+      dbPath: join(dir, "w.db"),
+      keystorePath: join(dir, "w.json"),
+      keystoreKek: "d".repeat(64),
+      trustedExternalExecutorDids: ["did:bank:external-clearing"],
+    });
+
+    const proxyA = await generateKeyPair("did:workload:bank-a-proxy#key-1");
+    const proxyB = await generateKeyPair("did:workload:bank-b-proxy#key-1");
+    const rogueExt = await generateKeyPair("did:bank:rogue-clearing#key-1");
+    await request(app).post("/register-key").send({ kid: proxyA.kid, publicKeyHex: Buffer.from(proxyA.publicKey).toString("hex"), role: "proxy" }).expect(200);
+    await request(app).post("/register-key").send({ kid: proxyB.kid, publicKeyHex: Buffer.from(proxyB.publicKey).toString("hex"), role: "proxy" }).expect(200);
+    await request(app).post("/register-key").send({ kid: rogueExt.kid, publicKeyHex: Buffer.from(rogueExt.publicKey).toString("hex"), role: "external_executor" }).expect(200);
+
+    const payment = { recipient: "Acme Corp", account: "ACC-A-001", amount_usd: 100, currency: "USD" };
+    const { envelope: intent } = await buildIntentEnvelope({
+      initiatorDid: "did:workload:bank-a-agent", vcRef: "vc:1", targetDid: "did:workload:bank-b-proxy",
+      mcpDeploymentId: "did:workload:bank-b-proxy", toolName: "execute_payment",
+      toolSchemaHash: "h", mcpSessionId: "s", args: payment, proxyKey: proxyA, payment,
+    });
+    await request(app).post("/evidence").send({ envelope: intent }).expect(200);
+
+    // Bank-A attempting to self-accept must be rejected (403)
+    const selfAccept = await buildAcceptanceReceipt({ intentEnvelope: intent, policyEvalInput: { decision: "ACCEPTED" }, proxyKey: proxyA });
+    await request(app).post("/evidence").send({ envelope: selfAccept }).expect(403);
+
+    // Untrusted external executor DID must be rejected (403)
+    const rogueConf = await buildExternalConfirmationEnvelope({
+      traceId: intent.trace_id, executorDid: "did:bank:rogue-clearing", externalRef: "R-1",
+      settlementStatus: "CREDITED", settled: payment, executorKey: rogueExt,
+    });
+    await request(app).post("/evidence").send({ envelope: rogueConf }).expect(403);
+
+    // Conflicting pre-ingested intent on /co-sign returns 409
+    const acceptance = await buildAcceptanceReceipt({ intentEnvelope: intent, policyEvalInput: { decision: "ACCEPTED" }, proxyKey: proxyB });
+    const tamperedIntent = { ...intent, payload: { ...intent.payload, args_hash: "0".repeat(64) } };
+    // Tampered intent fails signature verification first (400); re-signed same trace_id fails atomic conflict (409)
+    await request(app).post("/co-sign").send({ intent: tamperedIntent, acceptance }).expect(400);
+    const { signatures: _drop, ...intentBody } = intent;
+    const resignedBase = { ...intentBody, payload: { ...intent.payload, args_hash: "f".repeat(64) } };
+    const resignedSig = await signEnvelope(resignedBase as Record<string, unknown>, proxyA, "proxy");
+    const conflictingIntent = { ...resignedBase, signatures: [resignedSig] };
+    const conflictingAcceptance = await buildAcceptanceReceipt({ intentEnvelope: conflictingIntent, policyEvalInput: { decision: "ACCEPTED" }, proxyKey: proxyB });
+    await request(app).post("/co-sign").send({ intent: conflictingIntent, acceptance: conflictingAcceptance }).expect(409);
+
+    // Malformed envelope types, invalid mandate scope, and invalid external settled terms return 400
+    await request(app).post("/evidence").send({ envelope: "not-an-object" }).expect(400);
+    await request(app).post("/evidence").send({ envelope: { envelope_type: "MandateEnvelope", scope: { bad: 1 }, signatures: [] } }).expect(400);
+    await request(app).post("/evidence").send({
+      envelope: {
+        envelope_type: "ExternalConfirmationEnvelope",
+        trace_id: intent.trace_id,
+        executor_did: "did:bank:external-clearing",
+        settled: { ...payment, extra: true },
+        signatures: [],
+      },
+    }).expect(400);
+
+    // Two non-handshake registered proxies cannot submit ExecutionEnvelope for Bank-A/Bank-B's trace (403)
+    const proxyC = await generateKeyPair("did:workload:bank-c-proxy#key-1");
+    const proxyD = await generateKeyPair("did:workload:bank-d-proxy#key-1");
+    await request(app).post("/register-key").send({ kid: proxyC.kid, publicKeyHex: Buffer.from(proxyC.publicKey).toString("hex"), role: "proxy" }).expect(200);
+    await request(app).post("/register-key").send({ kid: proxyD.kid, publicKeyHex: Buffer.from(proxyD.publicKey).toString("hex"), role: "proxy" }).expect(200);
+    const spoofExecC = await buildExecutionEnvelope({ intentEnvelope: intent, acceptanceReceipt: acceptance, status: "COMPLETED", outputData: { ok: true }, proxyKey: proxyC, payment });
+    const spoofSigD = await signEnvelope(spoofExecC as unknown as Record<string, unknown>, proxyD, "proxy");
+    await request(app).post("/evidence").send({ envelope: { ...spoofExecC, signatures: [...spoofExecC.signatures, spoofSigD] } }).expect(403);
+    const spoofExecA = await buildExecutionEnvelope({ intentEnvelope: intent, acceptanceReceipt: acceptance, status: "COMPLETED", outputData: { ok: true }, proxyKey: proxyA, payment });
+    const spoofSigC = await signEnvelope(spoofExecA as unknown as Record<string, unknown>, proxyC, "proxy");
+    await request(app).post("/evidence").send({ envelope: { ...spoofExecA, signatures: [...spoofExecA.signatures, spoofSigC] } }).expect(403);
+
+    // Valid execution stored once; same payload with an extra proxy signature conflicts (409)
+    const validExec = await buildExecutionEnvelope({ intentEnvelope: intent, acceptanceReceipt: acceptance, status: "COMPLETED", outputData: { ok: true }, proxyKey: proxyA, payment });
+    const validSigB = await signEnvelope(validExec as unknown as Record<string, unknown>, proxyB, "proxy");
+    const validSigC = await signEnvelope(validExec as unknown as Record<string, unknown>, proxyC, "proxy");
+    await request(app).post("/evidence").send({ envelope: { ...validExec, signatures: [...validExec.signatures, validSigB] } }).expect(200);
+    await request(app).post("/evidence").send({ envelope: { ...validExec, signatures: [...validExec.signatures, validSigB, validSigC] } }).expect(409);
+
+    // Valid acceptance ingested via /evidence succeeds; stale revocation timestamp returns 400
+    const { envelope: intent2 } = await buildIntentEnvelope({
+      initiatorDid: "did:workload:bank-a-agent", vcRef: "vc:2", targetDid: "did:workload:bank-b-proxy",
+      mcpDeploymentId: "did:workload:bank-b-proxy", toolName: "execute_payment",
+      toolSchemaHash: "h", mcpSessionId: "s", args: payment, proxyKey: proxyA, payment,
+    });
+    const accept2 = await buildAcceptanceReceipt({ intentEnvelope: intent2, policyEvalInput: { decision: "REJECTED" }, decision: "REJECTED", proxyKey: proxyB });
+    await request(app).post("/evidence").send({ envelope: intent2 }).expect(200);
+    await request(app).post("/evidence").send({ envelope: accept2 }).expect(200);
+    const staleRevokeTs = new Date(Date.now() - 10 * 60_000).toISOString();
+    const staleRevokeSig = await signEnvelope({ did: "did:workload:bank-c-proxy", revoke_kid: proxyC.kid, timestamp: staleRevokeTs }, proxyC, "proxy");
+    await request(app).post("/revoke-key").send({ kid: proxyC.kid, endorsement: staleRevokeSig, timestamp: staleRevokeTs }).expect(400);
   });
 });

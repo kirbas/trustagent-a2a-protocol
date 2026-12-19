@@ -16,9 +16,15 @@ import express from "express";
 import cors from "cors";
 import { fileURLToPath } from "url";
 import { loadOrCreateKeyPair } from "@trustagentai/a2a-core";
-import type { IntentEnvelope, AcceptanceReceipt, SignatureBlock, KeyPair } from "@trustagentai/a2a-core";
+import type {
+  IntentEnvelope,
+  AcceptanceReceipt,
+  SignatureBlock,
+  SignerRole,
+  KeyPair,
+} from "@trustagentai/a2a-core";
 import { initDb, verifyCoSignChain, clearCoSigns } from "./db.js";
-import { CoSignService } from "./witness.js";
+import { CoSignService, EvidenceHttpError } from "./witness.js";
 import { initBlobDb, putBlob, getBlob, clearBlobs, type BlobInput } from "./blob-db.js";
 
 const PORT = Number(process.env.PORT ?? 3003);
@@ -31,6 +37,9 @@ export interface ServerConfig {
   dbPath: string;
   keystorePath: string;
   keystoreKek: string;
+  trustedExternalExecutorDids?: string[];
+  demoMode?: boolean;
+  corsOrigin?: string;
 }
 
 /** Builds the Express app and wires all routes, without binding to a port. */
@@ -38,11 +47,32 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
   const witnessKey = await loadOrCreateKeyPair(WITNESS_KID, config.keystorePath, config.keystoreKek);
   initDb(config.dbPath);
   initBlobDb(config.dbPath);
-  const service = new CoSignService(witnessKey);
+  const trustedDids = new Set(
+    config.trustedExternalExecutorDids ??
+      (process.env.TRUSTED_EXTERNAL_EXECUTOR_DIDS ?? "did:bank:external-clearing")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+  );
+  const demoMode = config.demoMode ?? process.env.DEMO_MODE === "true";
+  const allowedOrigins = (
+    config.corsOrigin ??
+    process.env.CORS_ORIGIN ??
+    "http://localhost:3000,http://127.0.0.1:3000"
+  )
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const service = new CoSignService(witnessKey, trustedDids);
 
   const app = express();
+  app.use((_req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    next();
+  });
   app.use(express.json({ limit: "1mb" }));
-  app.use(cors({ origin: "*" }));
+  app.use(cors({ origin: allowedOrigins, methods: ["GET", "POST", "PUT", "OPTIONS"] }));
   app.use((req, _res, next) => {
     console.log(`[trust-agent-cloud] ${req.method} ${req.url}`);
     next();
@@ -52,8 +82,9 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
     res.json({ ok: true, witness_kid: witnessKey.kid })
   );
 
+  // TODO(security): unauthenticated demo endpoint — add mTLS/service auth before production.
   app.post("/register-key", async (req, res) => {
-    const { kid, publicKeyHex, endorsement, timestamp } = req.body as {
+    const { kid, publicKeyHex, endorsement, timestamp, role } = req.body as {
       kid?: string;
       publicKeyHex?: string;
       endorsement?: SignatureBlock;
@@ -61,6 +92,7 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
        *  caller signed into the rotation attestation (verification hashes
        *  the attestation object, so a server-generated one would never match). */
       timestamp?: string;
+      role?: SignerRole;
     };
     if (!kid || !publicKeyHex) {
       res.status(400).json({ error: "kid and publicKeyHex are required" });
@@ -71,12 +103,13 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
       return;
     }
     try {
-      await service.registerKey(kid, publicKeyHex, endorsement, timestamp);
+      await service.registerKey(kid, publicKeyHex, endorsement, timestamp, role);
       console.log(`[trust-agent-cloud] registered peer key: ${kid}`);
       res.json({ ok: true });
     } catch (err) {
+      const status = err instanceof EvidenceHttpError ? err.status : 400;
       console.warn(`[trust-agent-cloud] key registration refused for ${kid}`, err);
-      res.status(400).json({ error: String(err) });
+      res.status(status).json({ error: String(err) });
     }
   });
 
@@ -97,8 +130,9 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
       console.log(`[trust-agent-cloud] revoked key: ${kid}`);
       res.json({ ok: true });
     } catch (err) {
+      const status = err instanceof EvidenceHttpError ? err.status : 400;
       console.warn(`[trust-agent-cloud] key revocation refused for ${kid}`, err);
-      res.status(400).json({ error: String(err) });
+      res.status(status).json({ error: String(err) });
     }
   });
 
@@ -128,8 +162,42 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
       );
       res.json({ cosign_receipt: receipt, seq, prev_hash, idempotent });
     } catch (err) {
+      const status = err instanceof EvidenceHttpError ? err.status : 400;
       console.warn(`[trust-agent-cloud] REFUSED ${intent.trace_id} — ${err}`);
-      res.status(400).json({ error: String(err) });
+      res.status(status).json({ error: String(err) });
+    }
+  });
+
+  // TODO(security): unauthenticated demo endpoint — add mTLS/service auth before production.
+  app.post("/evidence", async (req, res) => {
+    const { envelope } = req.body as { envelope?: unknown };
+    if (!envelope) {
+      res.status(400).json({ error: "envelope is required" });
+      return;
+    }
+    try {
+      const result = await service.ingestEvidence(envelope);
+      res.json(result);
+    } catch (err) {
+      const status = err instanceof EvidenceHttpError ? err.status : 400;
+      const message = err instanceof EvidenceHttpError ? err.message : "invalid evidence envelope";
+      console.warn(`[trust-agent-cloud] evidence refused (${status}): ${err}`);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // TODO(security): unauthenticated demo endpoint — add auth before production.
+  app.get("/reconcile-report/:traceId", async (req, res) => {
+    try {
+      const report = await service.getReconciliationReport(req.params.traceId);
+      if (!report) {
+        res.status(404).json({ error: "trace not found" });
+        return;
+      }
+      res.json(report);
+    } catch (err) {
+      console.warn(`[trust-agent-cloud] reconcile failed for ${req.params.traceId}`, err);
+      res.status(500).json({ error: "reconciliation failed" });
     }
   });
 
@@ -163,7 +231,12 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
     res.json(blob);
   });
 
+  // TODO(security): unauthenticated demo endpoint — gated behind DEMO_MODE=true.
   app.post("/reset", (_req, res) => {
+    if (!demoMode) {
+      res.status(403).json({ error: "reset is disabled unless DEMO_MODE=true" });
+      return;
+    }
     clearCoSigns();
     clearBlobs();
     res.json({ ok: true });

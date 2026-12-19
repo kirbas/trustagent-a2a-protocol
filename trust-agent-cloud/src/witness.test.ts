@@ -87,20 +87,20 @@ describe("CoSignService.coSign", () => {
     const { receipt, seq, prev_hash, idempotent } = await svc.coSign(h.intent, h.acceptance);
 
     expect(idempotent).toBe(false);
-    expect(seq).toBe(0);
-    expect(prev_hash).toBe("0".repeat(64));
+    expect(seq).toBe(2);
+    expect(prev_hash).toHaveLength(64);
     await expect(
       verifyCoSignReceipt(receipt, h.intent, h.acceptance, witnessKey.publicKey)
     ).resolves.toBeUndefined();
   });
 
-  it("appends exactly one link to the witness hash-chain and keeps it valid", async () => {
+  it("appends INTENT, ACCEPTANCE, and COSIGN atomically to the witness hash-chain and keeps it valid", async () => {
     const h = await makeHandshake();
     const { svc } = await serviceWith(h);
 
     await svc.coSign(h.intent, h.acceptance);
 
-    expect(getCoSignChain()).toHaveLength(1);
+    expect(getCoSignChain().map((r) => r.type)).toEqual(["INTENT", "ACCEPTANCE", "COSIGN"]);
     expect(verifyCoSignChain().valid).toBe(true);
   });
 
@@ -114,11 +114,11 @@ describe("CoSignService.coSign", () => {
     expect(second.idempotent).toBe(true);
     expect(second.seq).toBe(first.seq);
     expect(second.prev_hash).toBe(first.prev_hash);
-    expect(getCoSignChain()).toHaveLength(1);
+    expect(getCoSignChain()).toHaveLength(3);
     expect(verifyCoSignChain().valid).toBe(true);
   });
 
-  it("chains two distinct transactions in order (seq 0, 1) and stays valid", async () => {
+  it("chains two distinct transactions in order (seq 2, 5) and stays valid", async () => {
     const h1 = await makeHandshake();
     const { svc } = await serviceWith(h1);
     const r1 = await svc.coSign(h1.intent, h1.acceptance);
@@ -128,9 +128,9 @@ describe("CoSignService.coSign", () => {
     const h2 = await makeHandshake({ proxyAKey: h1.proxyAKey, proxyBKey: h1.proxyBKey });
     const r2 = await svc.coSign(h2.intent, h2.acceptance);
 
-    expect(r1.seq).toBe(0);
-    expect(r2.seq).toBe(1);
-    expect(getCoSignChain()).toHaveLength(2);
+    expect(r1.seq).toBe(2);
+    expect(r2.seq).toBe(5);
+    expect(getCoSignChain()).toHaveLength(6);
     expect(verifyCoSignChain().valid).toBe(true);
   });
 });
@@ -145,7 +145,7 @@ describe("CoSignService key-transparency (Delta #6)", () => {
 
     const newKey = await generateKeyPair(`${did}#key-2`);
     const newPubHex = Buffer.from(newKey.publicKey).toString("hex");
-    const rotatedAt = "2026-02-01T00:00:00.000Z";
+    const rotatedAt = new Date().toISOString();
     const attestation = buildRotationAttestation(did, newKey.kid, newPubHex, rotatedAt);
     const endorsement = await signRotation(attestation, oldKey);
     await expect(svc.registerKey(newKey.kid, newPubHex, endorsement, rotatedAt)).resolves.toBeUndefined();
@@ -198,7 +198,7 @@ describe("CoSignService key-transparency (Delta #6)", () => {
     const key = await generateKeyPair(`${did}#key-1`);
     await svc.registerKey(key.kid, Buffer.from(key.publicKey).toString("hex"));
 
-    const revokedAt = "2026-02-01T00:00:00.000Z";
+    const revokedAt = new Date().toISOString();
     const revokeAttestation = { did, revoke_kid: key.kid, timestamp: revokedAt };
     const revokeEndorsement = await signEnvelope(revokeAttestation, key, "proxy");
     await expect(svc.revokeKey(key.kid, revokeEndorsement, revokedAt)).resolves.toBeUndefined();
