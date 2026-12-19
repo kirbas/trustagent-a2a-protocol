@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-18
 **Repo:** `Trust-Agent` (`@trustagentai/a2a-core`, `trust-agent-cloud`, `external-bank`, `Bank-A/proxy`, `Bank-B/proxy`, `frontend`)
-**Status:** Draft — Pending User Review
+**Status:** Security-Hardened Draft — Pending User Review
 
 ---
 
@@ -21,48 +21,39 @@ A human principal authorizes a payment of **$4,800 USD to Acme Corp (`ACC-A-001`
 5. **No Bank Confirmation (`no_confirmation`)**: `external-bank` sends no confirmation → **`UNCONFIRMED`** (`NO_EXTERNAL_CONFIRMATION`).
 
 ### Scope & Non-Goals (YAGNI)
-- **In scope (Subproject 1):** Human-signed `MandateEnvelope` (simulated principal key on Bank-A), deterministic payment demo flow, `external-bank` service in `docker-compose`, independent witness evidence ingestion and `reconcileChain()` engine, `PaymentDemoPanel` and `Reconcile` tab in `DisputeConsole`.
-- **Out of scope (deferred to later subprojects):** Client-side WebCrypto/passkey signing, real Wise/Stripe sandbox APIs, offline export/CLI verification of full Dispute Packs, Google AP2 schema adapter, AWS/Microsoft gateway connectors, WORM decryption inside witness.
+- **In scope (Subproject 1):** Human-signed `MandateEnvelope` (simulated principal key on Bank-A), deterministic payment demo flow, `external-bank` service in `docker-compose`, independent witness evidence ingestion, durable key-transparency persistence, and `reconcileChain()` engine, `PaymentDemoPanel` and `Reconcile` tab in `DisputeConsole`, plus closing the trust-boundary defects identified in the security audit.
+- **Out of scope (deferred to later subprojects):** Client-side WebCrypto/passkey signing (principal key currently co-located on Bank-A for demo only; never carry to production), real Wise/Stripe sandbox APIs, offline export/CLI verification of full Dispute Packs, Google AP2 schema adapter, AWS/Microsoft gateway connectors, WORM decryption inside witness.
 - **Backward compatibility:** Existing LLM demo (`POST /trigger`, `strands_agent.py`, `decision_agent.py`), WORM blobs, Degraded Mode, Merkle anchoring, and all existing tests remain untouched and green.
 
 ---
 
-## 2. Data Model & Reconciliation Engine (`@trustagentai/a2a-core`)
+## 2. Data Model, Key Lifecycle & Reconciliation Engine (`@trustagentai/a2a-core`)
 
 Reuses existing Ed25519 + RFC 8785 JCS primitives (`computeEnvelopeHash`, `signEnvelope`, `verifySignature`, `KeyRegistry`) in [trust-agent/src/crypto.ts](file:///home/ikarin/trust-agent/Trust-Agent/trust-agent/src/crypto.ts) and [trust-agent/src/key-registry.ts](file:///home/ikarin/trust-agent/Trust-Agent/trust-agent/src/key-registry.ts).
 
-### 2.1 Signature Roles & Shared Types
+### 2.1 Signature Roles, KeyRegistry Hardening & Shared Types
 Extend `SignatureBlock.role` in `trust-agent/src/crypto.ts`:
 ```ts
-role: "proxy" | "agent" | "witness" | "principal" | "external_executor";
+export type SignerRole = "proxy" | "agent" | "witness" | "principal" | "external_executor";
 ```
 
-Shared `PaymentTerms` in `trust-agent/src/envelopes.ts`:
+**KeyRegistry hardening (`trust-agent/src/key-registry.ts`):**
+Because `computeEnvelopeHash` strips `signatures`, `SignatureBlock.role` is unsigned and MUST NEVER be trusted as an authorization claim by itself.
+1. **Role-to-key binding:** Add `role: SignerRole` (default `"proxy"` for backward compatibility) to `KeyEpoch` and `KeyRegistry.register(...)` / `registerByKid(...)`. Expose `resolveActiveByKid(kid: string, atTimestamp: string, expectedRole?: SignerRole): Uint8Array | undefined` and `exportEpochs()` / `loadEpochs()` for durable persistence.
+2. **Block revoked-key resurrection:** In `KeyRegistry.register()`, if `last` exists and `last.validUntil !== null`, **throw** (`cannot rotate a revoked DID`) — a revoked key can never endorse a new epoch.
+3. **Server-stamped epochs & numeric time comparison:** Parse timestamps with `Date.parse(...)` and fail closed if `!Number.isFinite(ms)`. Compare parsed milliseconds (never raw strings) in `resolveAt` and `resolveActiveByKid`. On HTTP `/register-key` and `/revoke-key`, stamp `validFrom`/`validUntil` with the server clock after verifying that any signed attestation `timestamp` is finite ISO-8601 within ±5 minutes of server time and `>= last.validFrom`.
+4. **Handshake identity binding (`trust-agent/src/co-sign.ts`):** Update `verifyHandshake` to require that `intent` and `acceptance` are signed by **distinct** DIDs (`didFromKid(intentSig.kid) !== didFromKid(acceptSig.kid)`), that `didFromKid(acceptSig.kid) === intent.target.did`, and that both keys hold role `"proxy"`.
+
+**Shared `PaymentTerms` (`trust-agent/src/envelopes.ts`):**
 ```ts
 export interface PaymentTerms {
-  recipient: string;   // e.g. "Acme Corp"
-  account: string;     // e.g. "ACC-A-001"
-  amount_usd: number;  // finite > 0, at most 2 decimal places (whole cents)
-  currency: string;    // e.g. "USD"
+  recipient: string;   // non-empty string <= 128 chars, e.g. "Acme Corp"
+  account: string;     // non-empty string <= 128 chars, e.g. "ACC-A-001"
+  amount_usd: number;  // finite > 0, <= 1_000_000_000, max 2 decimal places
+  currency: string;    // ISO-4217 allowlist, e.g. "USD"
 }
 ```
-
-**Amount comparison rule:** All amount checks (`===`, `<=`) compare integer cents via `toCents(x) = Math.round(x * 100)`, never raw floats. Input validation rejects any amount where `Math.abs(x * 100 - toCents(x)) > 1e-6` (more than 2 decimals). `toCents` lives in `reconcile.ts` and is the only amount comparison used by `reconcileChain` and `evaluateMandatePolicy`.
-
-### 2.1.1 Key Resolution (`trust-agent/src/key-registry.ts`)
-`KeyRegistry.resolveByKid` ignores validity (history lookup) and `resolveAt` is keyed by DID, so add:
-```ts
-/** Key for `kid` only if its epoch was valid at `at` (validFrom <= at < validUntil). */
-resolveByKidAt(kid: string, at: string): Uint8Array | undefined;
-```
-Implemented via `didFromKid(kid)` → `epochsByDid` → epoch with matching `kid` and the validity window. `KeyResolver = (kid: string, at: string) => Uint8Array | undefined` is always backed by this method.
-
-**Which clock (`at`):** Never the signer-asserted `envelope.timestamp` — a compromised, later-revoked key could backdate it. Instead:
-- Live checks (`POST /evidence`, `POST /co-sign`, Bank-B policy gate) use the verifier's own clock (`new Date().toISOString()`).
-- `reconcileChain` uses each evidence row's witness-assigned `created_at` (the witness receipt time already stored in `cosigns`).
-
-The existing `/co-sign` path switches from `resolveByKid` to `resolveByKidAt(kid, now)`, so `/co-sign` and `/evidence` apply one trust rule.
-`TODO(security)`: receipt-time checks trust the witness clock; production should anchor it (e.g. RFC 3161 TSA).
+Validation helper `validatePaymentTerms(value)` enforces a **strict 4-key allowlist** (rejecting any extra properties such as `override_account` or `iban`), finite positive `amount_usd` with at most 2 decimal places, and integer-cent conversion `toCents(amount_usd) = Math.round(amount_usd * 100)` for exact comparisons.
 
 ### 2.2 New & Extended Envelopes (`spec_version: "0.5"`)
 
@@ -80,13 +71,13 @@ export interface MandateEnvelope {
     tool_name: string;           // e.g. "execute_payment"
     recipient: string;
     account: string;
-    max_amount_usd: number;
+    max_amount_usd: number;      // finite > 0, max 2 decimals
     currency: string;
   };
   signatures: SignatureBlock[];
 }
 ```
-Builder: `buildMandateEnvelope(params)` in `trust-agent/src/envelopes.ts`.
+Builder: `buildMandateEnvelope(params)` in `trust-agent/src/envelopes.ts`. `scope` enforces a strict 5-key allowlist.
 
 2. **`IntentEnvelope`** (backward-compatible extension):
 Add optional fields (omitted when undefined so existing JCS hashes and tests do not change):
@@ -94,9 +85,7 @@ Add optional fields (omitted when undefined so existing JCS hashes and tests do 
 mandate_hash?: string;   // computeEnvelopeHash(mandateEnvelope)
 payment?: PaymentTerms;
 ```
-Because `computeEnvelopeHash` hashes the full JCS-canonicalized envelope minus `signatures`, both fields are cryptographically bound into the Intent signature and into `intent_hash` on `AcceptanceReceipt`, `CoSignReceipt`, and `ExecutionEnvelope`.
-
-**Args binding (no sidecar terms):** For `execute_payment`, the tool's `arguments` **are** the `PaymentTerms` — `payment` is a plaintext copy of the hashed args, not a separate value. Every verifier (`evaluateMandatePolicy`, `reconcileChain`) checks `intent.payload.args_hash === sha256Json(intent.payment)` (reusing `sha256Json` from `crypto.ts`). Otherwise an agent could sign honest `payment` terms while the tool receives different `arguments`.
+For `tool_name === "execute_payment"`, `args` MUST equal `payment` so `payload.args_hash === sha256Json(intent.payment)` cryptographically prevents smuggling extra keys in `arguments`. Because `computeEnvelopeHash` hashes the full JCS-canonicalized envelope minus `signatures`, both fields are cryptographically bound into the Intent signature and into `intent_hash` on `AcceptanceReceipt`, `CoSignReceipt`, and `ExecutionEnvelope`.
 
 3. **`ExecutionEnvelope`** (backward-compatible extension):
 Add optional field:
@@ -141,7 +130,21 @@ export type ReconciliationVerdict =
   | "UNCONFIRMED";
 
 export interface FieldDiff {
-  field: "tool_name" | "recipient" | "account" | "amount_usd" | "currency" | "expires_at" | "mandate_hash" | "intent_hash" | "acceptance_hash" | "args_hash" | "payment" | "signature" | "settlement_status" | "decision";
+  field:
+    | "tool_name"
+    | "recipient"
+    | "account"
+    | "amount_usd"
+    | "currency"
+    | "expires_at"
+    | "mandate_hash"
+    | "mandate_replay"
+    | "args_hash"
+    | "intent_hash"
+    | "acceptance_hash"
+    | "execution_status"
+    | "signature"
+    | "settlement_status";
   expected: string | number | null;
   actual: string | number | null;
 }
@@ -167,6 +170,7 @@ export interface ReconciliationReport {
     | "MANDATE_MISSING"
     | "MANDATE_INVALID_SIGNATURE"
     | "MANDATE_EXPIRED"
+    | "MANDATE_REPLAYED"
     | "MANDATE_HASH_MISMATCH"
     | "INTENT_INVALID_SIGNATURE"
     | "INTENT_MISMATCH"
@@ -175,7 +179,7 @@ export interface ReconciliationReport {
     | "ACCEPTANCE_HASH_MISMATCH"
     | "EXECUTION_INVALID_SIGNATURE"
     | "EXECUTION_MISMATCH"
-    | "EXECUTED_DESPITE_REJECTION"
+    | "EXECUTION_FAILED"
     | "EXTERNAL_INVALID_SIGNATURE"
     | "EXTERNAL_SETTLEMENT_MISMATCH"
     | "EXTERNAL_SETTLEMENT_FAILED"
@@ -192,23 +196,38 @@ export interface ReconciliationReport {
 }
 ```
 
-**Stage Evaluation Rules (strict causal order):**
-1. **`MANDATE`**: Must be present, have a valid `"principal"` signature resolved via `KeyResolver` (`resolveByKidAt(kid, at)`, §2.1.1), and match `intent.mandate_hash === computeEnvelopeHash(mandate)`. Also check `Date.parse(intent.timestamp) <= Date.parse(mandate.expires_at)`.
-2. **`INTENT`**: Must be present with valid `"proxy"` signature. First check the args binding `intent.payload.args_hash === sha256Json(intent.payment)` (diff field `args_hash`; missing `intent.payment` is diff field `payment`). Then compare `intent.target.tool_name === mandate.scope.tool_name`, `intent.payment.recipient === mandate.scope.recipient`, `intent.payment.account === mandate.scope.account`, `intent.payment.currency === mandate.scope.currency`, and `toCents(intent.payment.amount_usd) <= toCents(mandate.scope.max_amount_usd)`. Also verify `intent.initiator.did === mandate.authorized_agent_did`. Any violation produces `diffs` and marks `INTENT` as `MISMATCH`.
-3. **`ACCEPTANCE`**: Must be present with valid `"proxy"` signature and matching `intent_hash`.
-   - If `acceptance.decision === "REJECTED"`: marks `ACCEPTANCE` as `REJECTED` and sets `blocked_pre_execution = true`.
-     - No later `EXECUTION` and no `EXTERNAL_CONFIRMATION` → verdict **`REJECTED_BY_POLICY`** (preserving `first_divergence_stage = "INTENT"` if `INTENT` failed mandate checks, or `"MANDATE"` if mandate expired).
-     - An `EXECUTION` or `EXTERNAL_CONFIRMATION` exists anyway (funds moved despite the policy block) → verdict **`DIVERGENCE_DETECTED`**, `reason_code: "EXECUTED_DESPITE_REJECTION"`, `first_divergence_stage = "EXECUTION"` if an `ExecutionEnvelope` exists, else `"EXTERNAL_SETTLEMENT"` (diff field `decision`, expected `"REJECTED"`, actual `"EXECUTED"`/`"SETTLED"`). This takes precedence over an earlier `INTENT` mismatch, because it shows the gate was bypassed; the `INTENT` diffs stay in `stages`.
-4. **`EXECUTION`**: Must be present (unless blocked pre-execution) with valid `"proxy"` signature(s) and matching `intent_hash` + `acceptance_hash`. When `intent.payment` is present, `execution.payment` is **required**: if it is missing → `MISMATCH` (`EXECUTION_MISMATCH`, diff field `payment`); if present, it must match `intent.payment` (exact `recipient`, `account`, `currency`, `toCents(amount_usd)`).
-5. **`EXTERNAL_SETTLEMENT`**:
-   - Missing confirmation (when execution completed) → stage `MISSING`, verdict **`UNCONFIRMED`** (`NO_EXTERNAL_CONFIRMATION`) unless an earlier stage already had a `MISMATCH` (in which case the earlier divergence wins as `first_divergence_stage` with verdict `DIVERGENCE_DETECTED`).
-   - Invalid `"external_executor"` signature → stage `MISMATCH` (`EXTERNAL_INVALID_SIGNATURE`), verdict **`DIVERGENCE_DETECTED`**.
-   - Compare `externalConfirmation.settled` against `mandate.scope` (`recipient`, `account`, `currency`, `toCents(amount_usd) <= toCents(max_amount_usd)`) and `intent.payment` (`toCents(amount_usd) === toCents(intent.payment.amount_usd)`). Any mismatch → stage `MISMATCH` (`EXTERNAL_SETTLEMENT_MISMATCH`), verdict **`DIVERGENCE_DETECTED`** (even if status is `SENT`).
-   - If terms match and `settlement_status === "FAILED"` → stage `MISMATCH` (`EXTERNAL_SETTLEMENT_FAILED`), verdict **`DIVERGENCE_DETECTED`**.
-   - If terms match and `settlement_status === "SENT"` → stage `UNCONFIRMED` (`SENT_NOT_CREDITED`), verdict **`UNCONFIRMED`** (unless an earlier stage diverged).
-   - If terms match and `settlement_status === "CREDITED"` and all earlier stages are `OK` → stage `OK`, verdict **`MATCH`** (`VERIFIED_MATCH`).
+**Inputs to `reconcileChain(input)`:**
+- Envelopes (`mandate?`, `intent?`, `acceptance?`, `cosign?`, `execution?`, `externalConfirmation?`),
+- `resolveKey: (kid: string, atTimestamp: string, expectedRole: SignerRole) => Uint8Array | undefined`,
+- `trustedExternalExecutorDids: ReadonlySet<string>`,
+- `observedAt: { mandate?: string; intent?: string; acceptance?: string; execution?: string; external?: string }` (trusted witness `created_at` timestamps for fail-closed expiry & revocation checks, preventing attacker clock backdating),
+- `mandateConsumedByTrace?: string | null` (if this `mandate_hash` was already bound to an earlier distinct `trace_id`, flags `MANDATE_REPLAYED`).
 
-Also export a small helper `evaluateMandatePolicy(mandate, intent, resolveKey, at)` (covers the `MANDATE` and `INTENT` rules above, including the args binding) from `reconcile.ts` so `Bank-B/proxy` reuses the exact same mandate check logic (zero duplication between Bank-B policy gate and witness reconciliation).
+**Stage Evaluation Rules (strict causal order, fail-closed on all malformed fields/types):**
+1. **`MANDATE`**:
+   - Must be present with `envelope_type === "MandateEnvelope"`, valid strict 5-key `scope` (`max_amount_usd > 0`, 2 decimals), valid `"principal"` signature whose `didFromKid(kid) === mandate.principal.did` and key has role `"principal"` at `observedAt.mandate`.
+   - `intent.mandate_hash === computeEnvelopeHash(mandate)`.
+   - Single-use check: if `mandateConsumedByTrace && mandateConsumedByTrace !== trace_id`, mark `MANDATE` as `MISMATCH` (`MANDATE_REPLAYED`).
+   - Expiry check (fail-closed): parse `expiresMs = Date.parse(mandate.expires_at)` and `checkMs = Date.parse(observedAt.intent ?? intent.timestamp)`; if `!Number.isFinite(expiresMs) || !Number.isFinite(checkMs) || checkMs > expiresMs`, mark `MANDATE` as `MISMATCH` (`MANDATE_EXPIRED`).
+2. **`INTENT`**:
+   - Must have `envelope_type === "IntentEnvelope"`, matching `trace_id`, valid `"proxy"` signature (key registered with role `"proxy"` at `observedAt.intent`), valid strict 4-key `payment` (`amount_usd > 0`, 2 decimals), and `intent.payload.args_hash === sha256Json(intent.payment)` (blocks extra-field smuggling).
+   - Compare `intent.target.tool_name === mandate.scope.tool_name`, `intent.initiator.did === mandate.authorized_agent_did`, `intent.payment.recipient === mandate.scope.recipient`, `intent.payment.account === mandate.scope.account`, `intent.payment.currency === mandate.scope.currency`, and `toCents(intent.payment.amount_usd) <= toCents(mandate.scope.max_amount_usd)`.
+3. **`ACCEPTANCE`**:
+   - Must have `envelope_type === "AcceptanceReceipt"`, matching `trace_id`, `decision` in `("ACCEPTED" | "REJECTED")`, matching `intent_hash`, and valid `"proxy"` signature with `didFromKid(kid) === intent.target.did` AND `didFromKid(kid) !== didFromKid(intentProxySig.kid)`.
+   - If `acceptance.decision === "REJECTED"`: marks `ACCEPTANCE` as `REJECTED`, sets `blocked_pre_execution = true`, and if no execution/external confirmation exists, resolves verdict to **`REJECTED_BY_POLICY`** (preserving `first_divergence_stage = "INTENT"` or `"MANDATE"`).
+4. **`EXECUTION`**:
+   - Must have `envelope_type === "ExecutionEnvelope"`, matching `trace_id`, `intent_hash`, `acceptance_hash`, and **valid `"proxy"` signatures from BOTH distinct handshake proxy DIDs** (`didFromKid(intentProxySig.kid)` and `intent.target.did`).
+   - Check `execution.status === "COMPLETED"` (if `"FAILED"`, mark `EXECUTION` as `MISMATCH` with `EXECUTION_FAILED`).
+   - If `execution.payment` is present (required when `intent.payment` is present), validate strict 4-key `PaymentTerms` and exact equality with `intent.payment` (including integer cents).
+5. **`EXTERNAL_SETTLEMENT`**:
+   - Missing confirmation (when execution completed) → stage `MISSING`, verdict **`UNCONFIRMED`** (`NO_EXTERNAL_CONFIRMATION`) unless an earlier stage already had a `MISMATCH` (earlier divergence always wins as `first_divergence_stage` with verdict `DIVERGENCE_DETECTED`).
+   - Validate `envelope_type === "ExternalConfirmationEnvelope"`, matching `trace_id`, `settlement_status` in `("SENT" | "CREDITED" | "FAILED")`, strict 4-key `settled`, `didFromKid(sig.kid) === externalConfirmation.executor_did`, `trustedExternalExecutorDids.has(externalConfirmation.executor_did)`, and valid signature from a key with role `"external_executor"` at `observedAt.external`. Failure → `MISMATCH` (`EXTERNAL_INVALID_SIGNATURE`), verdict **`DIVERGENCE_DETECTED`**.
+   - Compare `settled` against `mandate.scope` (`recipient`, `account`, `currency`, `toCents(settled.amount_usd) <= toCents(mandate.scope.max_amount_usd)`) and `intent.payment` (`toCents(settled.amount_usd) === toCents(intent.payment.amount_usd)`). Any mismatch → `MISMATCH` (`EXTERNAL_SETTLEMENT_MISMATCH`), verdict **`DIVERGENCE_DETECTED`** (even if status is `SENT`).
+   - If terms match and `settlement_status === "FAILED"` → `MISMATCH` (`EXTERNAL_SETTLEMENT_FAILED`), verdict **`DIVERGENCE_DETECTED`**.
+   - If terms match and `settlement_status === "SENT"` → `UNCONFIRMED` (`SENT_NOT_CREDITED`), verdict **`UNCONFIRMED`** (unless an earlier stage diverged).
+   - If terms match and `settlement_status === "CREDITED"` and all earlier stages are `OK` → `OK`, verdict **`MATCH`** (`VERIFIED_MATCH`).
+
+Also export `evaluateMandatePolicy(mandate, intent, resolveKey, nowIso)` from `reconcile.ts` so `Bank-B/proxy` reuses the exact same mandate, expiry, strict-terms, and `args_hash` checks (zero duplication).
 
 ---
 
@@ -224,19 +243,17 @@ sequenceDiagram
 
     UI->>A: POST /payment-demo { mandate, scenario, mode }
     A->>W: POST /evidence { envelope: MandateEnvelope }
-    A->>B: POST /accept { intent, estimated_cost_usd, mandate, policy_mode }
-    alt mode=enforcement & Mandate mismatch
-        B->>W: POST /evidence (IntentEnvelope) + POST /evidence (result.denial, REJECTED)
-        B-->>A: 400 { error, errorCode }
+    A->>B: POST /accept { intent, estimated_cost_usd, mandate, policy_mode?, settlement_scenario? }
+    alt mode=enforcement & Mandate mismatch (after Intent sig/TTL/nonce verified)
+        B->>W: POST /evidence (IntentEnvelope) + POST /evidence (AcceptanceReceipt REJECTED)
+        B-->>A: 400 { error, errorCode, acceptance (REJECTED) }
     else ACCEPTED (match or mode=passive)
         B-->>A: 200 { acceptance (ACCEPTED) }
-        A->>W: POST /co-sign { intent, acceptance } (stores Intent, Acceptance, CoSignReceipt)
-        A->>B: POST /executed { execution, settlement_scenario }
-        B->>W: POST /evidence { envelope: ExecutionEnvelope }
-        B->>E: POST /settle { trace_id, payment, scenario } (awaited, 5s timeout)
+        A->>W: POST /co-sign { intent, acceptance } (atomic TX: Intent + Acceptance + CoSignReceipt)
+        A->>B: POST /executed { execution } (verified against ACCEPTED handshake)
+        B->>W: POST /evidence { envelope: ExecutionEnvelope (dual-signed) }
+        B->>E: POST /settle { trace_id, payment, scenario }
         E->>W: POST /evidence { envelope: ExternalConfirmationEnvelope } (direct, bypasses A & B)
-        E-->>B: 200 / 202
-        B-->>A: 200 { execution } (only after /settle resolved or timed out)
     end
     A-->>UI: 200 { trace_id, mandate_hash, status }
     UI->>W: GET /reconcile-report/:traceId
@@ -244,69 +261,82 @@ sequenceDiagram
 ```
 
 ### 3.1 `trust-agent-cloud` (Independent Witness, `:3003`)
-- **Storage (0 new tables):** Reuses existing hash-chained `cosigns` table in [trust-agent-cloud/src/db.ts](file:///home/ikarin/trust-agent/Trust-Agent/trust-agent-cloud/src/db.ts).
-  - Generalize `appendCoSign` into `appendEvidence(traceId, type, payload, signatures)` using deterministic primary key `rowId(traceId, type) = "${traceId}:${type.toLowerCase()}"` (keeping `appendCoSign` as a thin wrapper for backward compatibility).
-  - Supported `type` values: `"MANDATE"`, `"INTENT"`, `"ACCEPTANCE"`, `"COSIGN"`, `"EXECUTION"`, `"EXTERNAL_CONFIRMATION"`.
-  - For `"MANDATE"`, store `trace_id = computeEnvelopeHash(mandateEnvelope)` so lookup by `intent.mandate_hash` is a direct indexed query.
-  - **WORM conflict check:** If `rowId` exists, compare `computeEnvelopeHash(existing)` vs `computeEnvelopeHash(incoming)`. Identical → return `{ idempotent: true, conflict: false }`; different → return `{ conflict: true }` (server responds `409 Conflict`).
-    - *Signature semantics:* `computeEnvelopeHash` strips `signatures`, so a resubmission with the same body but different (still valid) signatures counts as idempotent and the **first stored copy wins**; the incoming signatures are discarded. This is safe because `ingestEvidence` verifies signatures before `appendEvidence` is called, so only validly signed bodies are ever stored. Adding a signature later (e.g. single → dual-signed `ExecutionEnvelope`) is not supported; only Bank-B posts the final dual-signed copy.
-  - Add `getEvidenceByTrace(traceId)` returning all rows for that `trace_id`. The linked `MANDATE` is fetched with the same function: `getEvidenceByTrace(intent.mandate_hash)`.
-  - Existing `verifyCoSignChain()` automatically validates the entire hash chain across all evidence types.
+- **Storage (`trust-agent-cloud/src/db.ts`):**
+  - **Evidence:** Reuses existing hash-chained `cosigns` table with deterministic primary key `rowId(traceId, type) = "${traceId}:${type.toLowerCase()}"` (keeping `appendCoSign` as a wrapper).
+    - Supported `type` values: `"MANDATE"`, `"INTENT"`, `"ACCEPTANCE"`, `"COSIGN"`, `"EXECUTION"`, `"EXTERNAL_CONFIRMATION"`.
+    - `"MANDATE"` rows store `trace_id = computeEnvelopeHash(mandateEnvelope)` and are fetched exclusively via `getMandateByHash(mandateHash)` (`WHERE trace_id = ? AND type = 'MANDATE'`). `getEvidenceByTrace(traceId)` filters `WHERE trace_id = ? AND type != 'MANDATE'` so a crafted `trace_id === mandate_hash` cannot collide.
+    - Track first trace consuming a `mandate_hash` (query `cosigns` where `type = 'INTENT'` and `json_extract(raw_payload, '$.mandate_hash') = ?` ordered by `seq ASC LIMIT 1` — zero extra table!).
+    - **WORM conflict check:** If `rowId` exists, compare `computeEnvelopeHash(existing)` vs `computeEnvelopeHash(incoming)` (and for dual-signed `EXECUTION`, signature counts/values). Identical → `{ idempotent: true, conflict: false }`; different → `{ conflict: true }` (`409 Conflict`).
+    - Existing `verifyCoSignChain()` automatically validates the entire hash chain across all evidence types.
+  - **Durable KeyRegistry (`key_epochs` table):** One small append-only SQLite table `key_epochs(did TEXT, kid TEXT PRIMARY KEY, public_key_hex TEXT, role TEXT, valid_from TEXT, valid_until TEXT)` loaded into `CoSignService.registry` on startup and **preserved across `POST /reset`**. Prevents both post-restart historical audit failures and post-restart TOFU hijacking.
 - **CoSignService (`trust-agent-cloud/src/witness.ts`):**
-  - `coSign(intent, acceptance)`: after `verifyHandshake`, idempotently appends `"INTENT"`, `"ACCEPTANCE"`, and `"COSIGN"` to the hash chain so witness holds the full signed handshake without extra round-trips.
-  - `coSign(...)` switches its resolver from `resolveByKid` to `resolveByKidAt(kid, now)` (§2.1.1).
-  - `ingestEvidence(envelope)`: validates `envelope_type` against allow-list, resolves the signer's key via `this.registry.resolveByKidAt(kid, now)` using the witness's own receipt time (rejecting unknown `kid`, keys revoked at receipt time, or invalid Ed25519 signatures with `403`), enforces expected signer role per envelope type (`"principal"` for `MandateEnvelope`, `"proxy"` for `Intent`/`Acceptance`/`Execution`, `"external_executor"` for `ExternalConfirmationEnvelope`), and calls `appendEvidence`.
-  - `getReconciliationReport(traceId)`: loads all evidence for `traceId`, resolves linked `MandateEnvelope` via `intent.mandate_hash`, runs `reconcileChain(...)` with `resolveByKidAt(kid, row.created_at)` (each row's witness receipt time), and returns `ReconciliationReport`.
-- **Reset behavior:** Existing `POST /reset` clears `cosigns` and `blobs` while preserving the in-memory `KeyRegistry`, so UI resets keep registered keys for Bank-A, Principal, Bank-B, and `external-bank` intact.
+  - Configured with `trustedExternalExecutorDids` from env `TRUSTED_EXTERNAL_EXECUTOR_DIDS` (comma-separated DIDs, defaulting to `did:bank:external-clearing`).
+  - `coSign(intent, acceptance)`: runs hardened `verifyHandshake` (distinct proxy DIDs + `target.did` binding), checks single-use `mandate_hash` conflict if present, and inside **one atomic SQLite transaction** verifies/appends `"INTENT"`, `"ACCEPTANCE"`, and `"COSIGN"` (throwing `409` on any hash conflict).
+  - `ingestEvidence(envelope)`:
+    - Allowlist: `MandateEnvelope`, `IntentEnvelope`, `AcceptanceReceipt`, `ExecutionEnvelope`, `ExternalConfirmationEnvelope`. Explicitly **rejects** `CoSignReceipt` (`400` — only witness mints `COSIGN`).
+    - Enforces strict DID + registered-role binding at server receipt time (`resolveActiveByKid`):
+      - `MandateEnvelope` → `didFromKid(kid) === mandate.principal.did`, role `"principal"`.
+      - `IntentEnvelope` → role `"proxy"`.
+      - `AcceptanceReceipt` → role `"proxy"`, and if `Intent` exists for `trace_id`, `didFromKid(kid) === intent.target.did` and `!== intent` signer DID.
+      - `ExecutionEnvelope` → **both** distinct handshake `"proxy"` signatures verified (rejects single-signed `ExecutionEnvelope` with `403` so neither bank can squat `${traceId}:execution`).
+      - `ExternalConfirmationEnvelope` → `didFromKid(kid) === executor_did`, role `"external_executor"`, AND `trustedExternalExecutorDids.has(executor_did)`.
+    - Appends to hash chain (`409` on conflict).
+  - `getReconciliationReport(traceId)`: loads trace rows (with their witness `created_at` timestamps), resolves linked `MandateEnvelope` via `getMandateByHash(intent.mandate_hash)`, checks first-consuming trace for `mandate_hash`, runs `reconcileChain(...)`, returns `ReconciliationReport`.
 - **HTTP Endpoints (`trust-agent-cloud/src/server.ts`):**
-  - `POST /evidence` — accepts `{ envelope }`, returns `200 { ok: true, type, trace_id, envelope_hash, seq, prev_hash, idempotent }`, `400` on schema error, `403` on invalid/unregistered signature, `409` on conflicting overwrite.
-  - `GET /reconcile-report/:traceId` — returns `200 ReconciliationReport` or `404` if no evidence exists for `traceId`.
-  - CORS unchanged: keeps the existing `cors({ origin: "*" })` used by `trust-agent-cloud`, `Bank-A/proxy`, and `Bank-B/proxy`. A fixed origin would break LAN access, because `getProxyUrl` derives service URLs from `window.location.hostname`. `external-bank` uses the same setting. Origin restriction is a production item (§5.2 `TODO(security)`).
+  - `POST /register-key` — accepts `{ kid, public_key_hex, role?, endorsement?, timestamp? }` (validates `role` against `SignerRole` allowlist, defaults to `"proxy"`, stamps server time, persists to `key_epochs`).
+  - `POST /evidence` — accepts `{ envelope }`, returns `200`, `400`, `403`, or `409`.
+  - `GET /reconcile-report/:traceId` — returns `200 ReconciliationReport` or `404`.
+  - `POST /reset` — gated behind `DEMO_MODE=true` (`403` when disabled); clears `cosigns` and `blobs` while preserving `key_epochs` / `KeyRegistry`.
+  - CORS allowlist via `CORS_ORIGIN` env var (defaults to `http://localhost:3000`).
 
 ### 3.2 New Service: `external-bank` (`:3004`)
-Minimal standalone TypeScript/Express service under `Trust-Agent/external-bank/` following the exact structure of `trust-agent-cloud/` (`package.json`, `tsconfig.json`, `vitest.config.ts`, `Dockerfile`, `src/server.ts`, `src/server.test.ts`), depending only on `@trustagentai/a2a-core` and `express`.
+Minimal standalone TypeScript/Express service under `Trust-Agent/external-bank/` (`package.json`, `tsconfig.json`, `vitest.config.ts`, `Dockerfile`, `src/server.ts`, `src/server.test.ts`), depending only on `@trustagentai/a2a-core` and `express`.
 - **Identity:** `did:bank:external-clearing#key-1`, loaded via `loadOrCreateKeyPair` from `/data/external-bank-keystore.json` encrypted under `EXTERNAL_BANK_KEYSTORE_KEK` (required env var, never hardcoded).
-- **Startup:** Registers public key directly with `trust-agent-cloud` (`POST ${TRUSTAGENT_URL}/register-key`) using retry helper (same pattern as `key-exchange.ts`).
+- **Startup:** Registers public key with `role: "external_executor"` directly with `trust-agent-cloud` (`POST ${TRUSTAGENT_URL}/register-key`) using retry helper.
 - **Endpoints:**
   - `GET /health` → `{ status: "ok", service: "external-bank", kid, did }`
-  - `POST /settle` → body `{ trace_id, payment: PaymentTerms, scenario: "honest" | "agent_swap" | "bank_swap" | "sent_only" | "no_confirmation" }`.
-    - **Test-only control:** `scenario` is a demo fixture that tells the simulated bank how to misbehave. It passes through Bank-A and Bank-B only as an opaque string; they never act on it. In a real deployment there is no `scenario`: the external bank reports what it actually settled. The handler carries a code comment saying so, and the field is the only non-production input on this endpoint.
-    - Validates inputs strictly (`400` on invalid fields).
+  - `POST /settle` → body `{ trace_id, payment: PaymentTerms, scenario? }`.
+    - Validates `trace_id` and strict 4-key `payment` (`400` on error). Non-`"honest"` scenarios (`bank_swap`, `sent_only`, `no_confirmation`) are accepted **only** when `DEMO_MODE=true` (otherwise `403`).
     - `no_confirmation`: returns `202 { status: "no_confirmation", submitted: false }` without calling `trust-agent-cloud`.
     - `honest` / `agent_swap`: builds `ExternalConfirmationEnvelope` with `settled = payment`, `settlement_status = "CREDITED"`.
     - `bank_swap`: builds `ExternalConfirmationEnvelope` with `settled = { ...payment, account: "ACC-DIVERTED-666" }`, `settlement_status = "CREDITED"`.
     - `sent_only`: builds `ExternalConfirmationEnvelope` with `settled = payment`, `settlement_status = "SENT"`.
     - Signs with `external-bank`'s Ed25519 key (`role: "external_executor"`), POSTs directly to `${TRUSTAGENT_URL}/evidence`, returns `200 { ok: true, confirmation }`.
-  - No shared database or keystore with Bank-A or Bank-B.
+  - Zero shared database or keystore with Bank-A or Bank-B.
 
 ### 3.3 `Bank-A/proxy` (`:3001`) & `ProxyAGateway`
-- **Principal key:** On startup, calls `loadOrCreateKeyPair("did:principal:bank-a-human#key-1", path.join(DATA_DIR, "principal-keystore.json"), BANK_A_KEYSTORE_KEK)` and registers it with `trust-agent-cloud` (`POST /register-key`) and `Bank-B/proxy` (`POST /register-peer-key`).
+- **Principal key:** On startup, calls `loadOrCreateKeyPair("did:principal:bank-a-human#key-1", path.join(DATA_DIR, "principal-keystore.json"), BANK_A_KEYSTORE_KEK)` and registers it with `role: "principal"` at `trust-agent-cloud` (`POST /register-key`) and `Bank-B/proxy` (`POST /register-peer-key`).
 - **`ProxyAGateway` (`trust-agent/src/trust-proxy.ts`):**
-  - Extend `McpToolCall["params"]` with optional `_mandate_hash?: string`, `_mandate?: MandateEnvelope`, `_policy_mode?: "passive" | "enforcement"`, `_settlement_scenario?: string`. There is **no `_payment` sidecar**: when `_mandate_hash` is set, the payment terms are `p.arguments as PaymentTerms` (the same object that is hashed into `args_hash` and handed to the executor, §2.2).
-  - Forward `_mandate_hash` and `payment = p.arguments` into `buildIntentEnvelope`, `payment` into `buildExecutionEnvelope`, `_mandate` and `_policy_mode` in the `POST /accept` body, and `_settlement_scenario` in the `POST /executed` body (`{ execution, settlement_scenario }`) to Bank-B.
+  - Extend `McpToolCall["params"]` with optional `_mandate_hash?: string`, `_payment?: PaymentTerms`, `_mandate?: MandateEnvelope`, `_policy_mode?: "passive" | "enforcement"`, `_settlement_scenario?: string`.
+  - Forward `_mandate_hash` and `_payment` into `buildIntentEnvelope` (and for `execute_payment`, set `args = _payment` so `args_hash === sha256Json(payment)`), `_payment` into `buildExecutionEnvelope`, and `_mandate`, `_policy_mode`, `_settlement_scenario` in `POST /accept`.
 - **New endpoint `POST /payment-demo` on `Bank-A/proxy`:**
-  - Input: `{ mandate: { recipient, account, max_amount_usd, currency?, ttl_seconds? }, scenario, mode }`.
+  - Gated behind `DEMO_MODE=true`. Input: `{ mandate: { recipient, account, max_amount_usd, currency?, ttl_seconds? }, scenario, mode }`.
   - Validates all fields strictly (`400` on error).
-  - Builds & signs `MandateEnvelope` with the principal key (`tool_name: "execute_payment"`, `authorized_agent_did: AGENT_DID`), POSTs it to `${TRUSTAGENT_URL}/evidence` (returns `503` if witness is unreachable).
-  - Constructs agent payment terms: same as `mandate.scope` except in `agent_swap` where `account` is `"ACC-ROGUE-999"`. These terms are passed as the tool call's `arguments` (`name: "execute_payment"`).
-  - Calls `proxyA.forwardToolCall(...)` with deterministic dummy executor that reads `call.params.arguments` (`{ settled_instruction: "dispatched", payment: call.params.arguments }`) and broadcasts SSE `thought` / `envelope` / `payment-demo-complete` events.
+  - Builds & signs `MandateEnvelope` with the principal key (`tool_name: "execute_payment"`, `authorized_agent_did: AGENT_DID`), POSTs it to `${TRUSTAGENT_URL}/evidence` (`503` if witness unreachable).
+  - Constructs agent `PaymentTerms`: same as `mandate.scope` except in `agent_swap` where `account` is `"ACC-ROGUE-999"`.
+  - Calls `proxyA.forwardToolCall(...)` with deterministic dummy executor (`{ settled_instruction: "dispatched", payment }`) and broadcasts SSE `thought` / `envelope` / `payment-demo-complete` events.
   - Returns `200 { trace_id, mandate_hash, decision, status }`.
 
 ### 3.4 `Bank-B/proxy` (`:3002`)
-- **`POST /accept`:**
-  - Accepts optional `mandate` and `policy_mode` (`"passive" | "enforcement"`) alongside `{ intent, estimated_cost_usd }`.
-  - When `mandate` is present, **skips the LLM call** to `bank-b-agent:4002/decide` and evaluates `evaluateMandatePolicy(mandate, intent, (kid, at) => proxyAPublicKeys.resolveByKidAt(kid, at), now)` deterministically.
-  - If `policy_mode === "enforcement"` and mandate validation fails: passes `manualRejection` to `proxyB.handleIntent(...)`, which already builds, signs and ledgers the REJECTED `AcceptanceReceipt` and returns it as `result.denial` (no second receipt is built). The existing rejection branch additionally posts `intent` and `result.denial` to `${TRUSTAGENT_URL}/evidence` so the witness has the full rejected trail. Response stays the existing `400 { error, errorCode }`; Proxy A ignores the body on non-OK responses, so execution never runs.
-- **`POST /executed`:**
-  - Body: `{ execution, settlement_scenario? }` (scenario comes from Proxy A; no server-side trace→scenario state).
-  - After dual-signing `ExecutionEnvelope` and persisting locally, if `execution.payment` is present, **before** sending the response:
-    1. Posts dual-signed `ExecutionEnvelope` to `${TRUSTAGENT_URL}/evidence`.
-    2. **Awaits** `POST ${EXTERNAL_BANK_URL}/settle` (5s timeout via `AbortSignal.timeout(5000)`) with `{ trace_id: execution.trace_id, payment: execution.payment, scenario: settlement_scenario }`. If `external-bank` is unreachable or times out, logs a warning and continues without failing `/executed` (witness will report `UNCONFIRMED`).
-    3. Only then responds `200 { ok, execution }`. Because Proxy A awaits `/executed` and `/payment-demo` awaits `forwardToolCall`, the external confirmation (if any) is in the witness before the UI fetches the report.
+- **RiskBudgetEngine allowlist:** Add `"execute_payment"` to `allowedTools` in `Bank-B/proxy/src/server.ts`.
+- **Server-owned policy mode:** Read `POLICY_MODE` env var (default `"enforcement"`). Caller-supplied `policy_mode` and `settlement_scenario` in `POST /accept` are honored **only** when `DEMO_MODE=true`; otherwise `POLICY_MODE` applies and `settlement_scenario` defaults to `"honest"`.
+- **`POST /accept` (strict verification order):**
+  1. Always verify `intent` TTL, nonce, and Proxy A signature FIRST (via `ProxyBGateway` pre-checks — never allow `manualRejection` to short-circuit before intent authentication, preventing unverified `REJECTED` signing oracle).
+  2. When `mandate` is present, **skip the LLM call** to `bank-b-agent:4002/decide` and evaluate `evaluateMandatePolicy(mandate, intent, resolveActiveKey, new Date().toISOString())` + single-use `consumedMandates` check (`mandate_hash` not already consumed by another trace).
+  3. If effective mode is `"enforcement"` and mandate validation or single-use check fails: record `DENIED_RECORD`, build a signed `AcceptanceReceipt` with `decision: "REJECTED"`, post both verified `intent` and `acceptance` to `${TRUSTAGENT_URL}/evidence`, broadcast `intent-rejected` SSE, and return `400 { error, errorCode, acceptance }`.
+  4. If `ACCEPTED`: mark `mandate_hash` consumed for `intent.trace_id`, persist accepted handshake state (`acceptedHandshakes` keyed by `trace_id`: `{ intent, acceptance, settlement_scenario, executed: false }`), and return `200 { acceptance }`.
+- **`POST /executed` (hardened against Enforcement bypass):**
+  1. Require an existing unexecuted `ACCEPTED` handshake for `execution.trace_id` (return `403` if absent, rejected, or already executed).
+  2. Verify Proxy A's signature on `execution` against the accepted intent's proxy `kid`.
+  3. Verify `execution.intent_hash === computeEnvelopeHash(accepted.intent)` and `execution.acceptance_hash === computeEnvelopeHash(accepted.acceptance)`.
+  4. If `accepted.intent.payment` exists, verify strict 4-key `execution.payment` equals `accepted.intent.payment` (exact fields + integer cents). Return `400`/`403` on mismatch without signing or settling.
+  5. Mark handshake `executed = true`, counter-sign **once** via `const dualSigned = await proxyB.handleExecution(execution)` (fixing the existing double-sign bug in `server.ts`), persist `dualSigned`, and if `dualSigned.payment` is present:
+     - Post `dualSigned` to `${TRUSTAGENT_URL}/evidence`.
+     - Call `POST ${EXTERNAL_BANK_URL}/settle` (5s timeout) with `{ trace_id: dualSigned.trace_id, payment: dualSigned.payment, scenario: accepted.settlement_scenario }`. If `external-bank` is unreachable/times out, log warning and continue (witness reports `UNCONFIRMED`).
 
 ### 3.5 Docker Compose & Environment
 - Add `external-bank` service (`:3004`, own volume `external-bank-data`, healthcheck on `/health`, depends on `trust-agent-cloud`) to [docker-compose.yml](file:///home/ikarin/trust-agent/Trust-Agent/docker-compose.yml).
-- Add `EXTERNAL_BANK_URL=http://external-bank:3004` to `bank-b-proxy`, `EXTERNAL_BANK_KEYSTORE_KEK` to `.env.example`, and `VITE_WITNESS_URL` / `VITE_EXTERNAL_BANK_URL` (optional build args / defaults to `localhost:3003` and `localhost:3004`) to `frontend`.
+- Add `EXTERNAL_BANK_URL=http://external-bank:3004` to `bank-b-proxy`, `TRUSTED_EXTERNAL_EXECUTOR_DIDS=did:bank:external-clearing` to `trust-agent-cloud`, `DEMO_MODE=true` to local compose demo services (default `false` in code!), `EXTERNAL_BANK_KEYSTORE_KEK` to `.env.example`, and optional `VITE_WITNESS_URL` / `VITE_EXTERNAL_BANK_URL` defaults (`localhost:3003` / `localhost:3004`) to `frontend`.
 
 ---
 
@@ -321,7 +351,7 @@ Follows existing direct-fetch pattern (`getProxyUrl` — no `nginx.conf` changes
    - `Run Payment Demo` button → `POST ${PROXY_A_URL}/payment-demo` → saves `trace_id`, automatically activates `Reconcile` tab in `DisputeConsole` for that `trace_id`.
    - Update `Reset` button to also call `POST ${WITNESS_URL}/reset`, and add health indicators for `trust-agent-cloud` and `external-bank` in `useSSE.tsx`.
 
-2. **`ReconcilePanel.tsx`** (new component, mounted by `DisputeConsole.tsx` as its 5th `Reconcile` tab; `DisputeConsole.tsx` only adds the tab entry, and all reconcile UI lives in `ReconcilePanel.tsx`. It fetches `GET ${WITNESS_URL}/reconcile-report/:traceId` directly from independent witness):
+2. **`ReconcilePanel.tsx` inside `DisputeConsole.tsx`** (new 5th tab `Reconcile`, fetches `GET ${WITNESS_URL}/reconcile-report/:traceId` directly from independent witness):
    - **Verdict Banner:**
      - `MATCH` (green)
      - `DIVERGENCE_DETECTED` (red) — prominently displays `First divergence: <stage>` + `summary`
@@ -338,41 +368,39 @@ Follows existing direct-fetch pattern (`getProxyUrl` — no `nginx.conf` changes
 | Case | Expected Behavior |
 |---|---|
 | `external-bank` unreachable / timeout (>5s) | `Bank-B` logs warning and finishes `/executed`; witness has no `ExternalConfirmationEnvelope` → `UNCONFIRMED (NO_EXTERNAL_CONFIRMATION)` |
-| UI fetches report right after `/payment-demo` returns | Deterministic: `/executed` awaits `/settle` before responding, so the report already includes the confirmation |
-| Execution or external confirmation exists after a `REJECTED` acceptance | `DIVERGENCE_DETECTED (EXECUTED_DESPITE_REJECTION)` at `EXECUTION` (or `EXTERNAL_SETTLEMENT` if no execution) |
-| `intent.payment` does not hash to `intent.payload.args_hash` | `INTENT` `MISMATCH` (diff `args_hash`) → `DIVERGENCE_DETECTED`; blocked in `Enforcement` |
-| `intent.payment` present but `execution.payment` missing | `EXECUTION` `MISMATCH` (diff `payment`) → `DIVERGENCE_DETECTED` |
-| Same body re-posted with different valid signatures | Idempotent `200`; the first stored copy (and its signatures) is kept |
-| Amount with more than 2 decimals | `400 Bad Request` at every API boundary |
 | Duplicate identical `POST /evidence` | Idempotent `200 { idempotent: true }` |
 | Conflicting overwrite for existing `(trace_id, type)` | `409 Conflict` (witness WORM integrity preserved) |
-| Invalid signature / unknown or revoked `kid` / wrong role | `POST /evidence` rejects `403`; `reconcileChain` marks stage `MISMATCH (INVALID_SIGNATURE)` |
-| Expired `Mandate` (`intent.timestamp > mandate.expires_at`) | Blocked in `Enforcement` (`REJECTED`); flagged at `MANDATE` in `Passive` / `reconcileChain` |
-| Invalid request body (`max_amount_usd <= 0`, empty `account`, unknown `scenario`/`mode`) | Strict `400 Bad Request`, generic error message (no stack traces or SQL errors) |
+| Wrong signer DID / wrong registered role / untrusted `executor_did` / single-signed `ExecutionEnvelope` | `POST /evidence` rejects `403`; `reconcileChain` marks stage `MISMATCH (INVALID_SIGNATURE)` |
+| Bank-A calls `POST /executed` without `ACCEPTED` handshake or with modified `payment` | `Bank-B` rejects `403`/`400` without counter-signing or calling `external-bank /settle` |
+| Mandate reused across second `trace_id` | `Bank-B Enforcement` rejects `400`; witness flags `MANDATE_REPLAYED` |
+| Expired `Mandate` (evaluated against trusted server/witness clock, fail-closed on `NaN`) | Blocked in `Enforcement` (`REJECTED`); flagged at `MANDATE` in `Passive` / `reconcileChain` |
+| Rotation attempted by revoked key | `KeyRegistry.register()` throws; HTTP `/register-key` returns `403` |
+| Extra keys in `PaymentTerms` or `args_hash` mismatch | Rejected `400` at boundary; flagged as `INTENT_MISMATCH` inside `reconcileChain` |
+| Invalid request body (`max_amount_usd <= 0`, >2 decimals, empty `account`, unknown `scenario`/`mode`) | Strict `400 Bad Request`, generic error message (no stack traces or SQL errors) |
 | `trust-agent-cloud` down during `/payment-demo` | Returns `503 Service Unavailable`; existing `/invoke` `DegradedModeGate` unaffected |
 
-### 5.2 Security Verification Plan
-- **Input validation:** Strict allow-lists for `scenario`, `mode`, `envelope_type`, `settlement_status`, `currency`; length caps (`<= 128` chars) and finite positive number checks (`> 0`, `<= 1_000_000_000`, at most 2 decimals) on all API boundaries (`Bank-A`, `Bank-B`, `trust-agent-cloud`, `external-bank`).
+### 5.2 Security Verification Plan (per `mandatory-secure-web-skills` & `security-audit`)
+- **Cryptographic identity & role isolation:** `KeyRegistry` binds `kid → role` and persists epochs to SQLite `key_epochs`; unsigned `SignatureBlock.role` is never trusted alone; `ExternalConfirmationEnvelope` requires both DID match and `TRUSTED_EXTERNAL_EXECUTOR_DIDS` membership; `AcceptanceReceipt` requires `intent.target.did` distinct from intent signer; `ExecutionEnvelope` requires both distinct proxy signatures.
+- **Anti-replay & trusted clock:** Single-use `mandate_hash` enforcement; trusted server/witness timestamps with fail-closed `Number.isFinite` checks; revoked keys cannot rotate.
+- **Input validation & anti-smuggling:** Strict key allowlists for `PaymentTerms` (4 keys) and `MandateEnvelope.scope` (5 keys); `args_hash === sha256Json(intent.payment)` check; integer-cent arithmetic (`amount_usd > 0`, max 2 decimals, `<= 1_000_000_000`); allowlists for `scenario`, `mode`, `envelope_type`, `settlement_status`, `currency`; `CoSignReceipt` excluded from `POST /evidence`.
+- **Fail-closed demo gating:** `DEMO_MODE` defaults to `false`; `/payment-demo`, `/reset`, caller `policy_mode` override, and non-`"honest"` `settlement_scenario` require `DEMO_MODE=true`.
 - **SQL injection prevention:** All SQLite queries in `trust-agent-cloud/src/db.ts` use parameterized prepared statements (`?`); SQL error details are never returned to HTTP clients.
 - **Cryptography & secrets:** Reuses `@noble/ed25519`, RFC 8785 JCS, and AES-256-GCM keystores (`loadOrCreateKeyPair`). `EXTERNAL_BANK_KEYSTORE_KEK` is read exclusively from environment variables — zero hardcoded secrets or literal fallbacks; private keys and KEKs are never logged.
 - **Frontend XSS & safe UI:** Pure React JSX rendering with automatic escaping; zero `dangerouslySetInnerHTML`, `innerHTML`, `alert()`, `confirm()`, or `prompt()`.
-- **HTTP security headers & CORS:** `external-bank` and updated routes enforce `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and explicit method allow-list (`GET`, `POST`, `OPTIONS`). CORS stays `origin: "*"` on all services, matching current behaviour and LAN access (§3.1).
+- **HTTP security headers & CORS:** `external-bank` and updated routes enforce `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, explicit method allow-list (`GET`, `POST`, `OPTIONS`), and `CORS_ORIGIN` allow-list (avoiding wildcard `*`).
 - **Test binding:** All automated tests run against in-memory `supertest` apps or `127.0.0.1` ephemeral ports (never `0.0.0.0`).
-- **`TODO(security)` (documented explicitly in code):** Local demo endpoints (`/payment-demo`, `/settle`, `/evidence`, `/reset`) follow the existing demo architecture without end-user session auth or mTLS; production deployments must enforce mTLS between services, OAuth2/OIDC BFF authentication for UI users, a CORS origin allow-list, rate limiting, HSM/KMS key custody, and a trusted time source for receipt-time key validity (§2.1.1).
+- **`TODO(security)` (documented explicitly in code):** Local demo endpoints (`/payment-demo`, `/settle`, `/evidence`, `/register-key`, `/reset`) follow the existing demo architecture without end-user session auth or mTLS, and the principal key is co-located on Bank-A for Subproject 1. Production deployments must move principal signing to client WebCrypto/passkey/HSM, enforce mTLS between services, add OAuth2/OIDC BFF auth and rate limiting, and keep `DEMO_MODE=false`.
 
 ### 5.3 Testing Strategy (Vitest + `supertest`, TDD)
-1. **Unit tests (`trust-agent/src/envelopes.test.ts`, `trust-agent/src/reconcile.test.ts`):**
-   - `buildMandateEnvelope` & `buildExternalConfirmationEnvelope` signing and verification.
-   - Backward compatibility: `IntentEnvelope` & `ExecutionEnvelope` without `payment`/`mandate_hash` produce unchanged canonical shapes.
-   - All `reconcileChain` verdicts & edge cases: `honest` (`MATCH`), `agent_swap` Passive (`DIVERGENCE_DETECTED` at `INTENT`), `agent_swap` Enforcement (`REJECTED_BY_POLICY`, `blocked_pre_execution: true`), `bank_swap` (`DIVERGENCE_DETECTED` at `EXTERNAL_SETTLEMENT`), `sent_only` (`UNCONFIRMED`), `no_confirmation` (`UNCONFIRMED`), expired mandate, tampered payload post-signature, mismatched `mandate_hash`, `FAILED` settlement, `payment` not matching `args_hash`, missing `execution.payment`, execution/settlement after `REJECTED` (`EXECUTED_DESPITE_REJECTION`), float amounts (`0.1 + 0.2` vs `0.3` compare equal via `toCents`), signer key revoked before receipt time, and `evaluateMandatePolicy`.
-   - `trust-agent/src/key-registry.test.ts`: `resolveByKidAt` returns the key inside its epoch, `undefined` at/after `validUntil`, before `validFrom`, and for unknown `kid`.
+1. **Unit tests (`trust-agent/src/envelopes.test.ts`, `reconcile.test.ts`, `key-registry.test.ts`, `co-sign.test.ts`):**
+   - `buildMandateEnvelope`, `buildExternalConfirmationEnvelope`, strict `PaymentTerms` validation (rejecting extra keys, `<= 0`, `NaN`, >2 decimals), backward compatibility of existing envelopes.
+   - `KeyRegistry` role binding, revoked-key rotation rejection, numeric timestamp comparison across ISO formats.
+   - `verifyHandshake` rejecting same-DID intent+acceptance or wrong `target.did`.
+   - All `reconcileChain` verdicts & security edge cases: `honest` (`MATCH`), `agent_swap` Passive (`DIVERGENCE_DETECTED` at `INTENT`), `agent_swap` Enforcement (`REJECTED_BY_POLICY`, `blocked_pre_execution: true`), `bank_swap` (`DIVERGENCE_DETECTED` at `EXTERNAL_SETTLEMENT`), `sent_only` (`UNCONFIRMED`), `no_confirmation` (`UNCONFIRMED`), `MANDATE_REPLAYED`, `MANDATE_EXPIRED` (including backdated `intent.timestamp` & invalid ISO), `args_hash` mismatch, single-signed `ExecutionEnvelope`, `EXECUTION_FAILED`, wrong-role/untrusted `executor_did` forgery, and `evaluateMandatePolicy`.
 2. **Service integration tests (`supertest` + `tmpdir()`):**
-   - `trust-agent-cloud/src/server.test.ts`: `POST /evidence` (valid, invalid sig `403`, wrong role `403`, idempotent repeat `200`, conflicting overwrite `409`), `GET /reconcile-report/:traceId` (all verdicts + `404`), and `GET /verify-chain` remains valid after mixed evidence types.
-   - `external-bank/src/server.test.ts`: `GET /health`, `POST /settle` across all 5 scenarios (`honest`, `agent_swap`, `bank_swap`, `sent_only`, `no_confirmation`), invalid inputs `400`, direct witness submission verified.
-   - `trust-agent-cloud` `/co-sign`: rejects a handshake signed by a key revoked before receipt time.
-   - `Bank-A/proxy/src/server.test.ts`: `POST /payment-demo` input validation (`400`), witness down (`503`), and tool `arguments` equal the forwarded payment terms. `Bank-A/proxy/src/server-witness.test.ts`: mandate posted to `/evidence`, Passive & Enforcement end-to-end against a mocked witness.
-   - `Bank-B/proxy/src/server.test.ts`: `/accept` with `mandate` skips `/decide`; Enforcement mismatch posts `intent` + `result.denial` to the witness and returns `400`; `/executed` awaits `/settle` before responding and still returns `200` when `/settle` times out.
-   - Regression of all existing test suites.
+   - `trust-agent-cloud/src/server.test.ts`: `POST /evidence` (valid, Bank-B forging `ExternalConfirmationEnvelope` → `403`, single-signed `ExecutionEnvelope` → `403`, `CoSignReceipt` → `400`, idempotent repeat `200`, conflict `409`), atomic `coSign` conflict `409`, `GET /reconcile-report/:traceId` (all verdicts + `404` + `trace_id === mandate_hash` isolation), durable `key_epochs` surviving simulated server restart + `POST /reset`, and `GET /verify-chain` green.
+   - `external-bank/src/server.test.ts`: `GET /health`, `POST /settle` across all 5 scenarios (`DEMO_MODE=true`), `DEMO_MODE=false` rejecting non-honest scenarios `403`, invalid inputs `400`, direct witness submission verified.
+   - `Bank-A/proxy` & `Bank-B/proxy` tests: `POST /payment-demo` (`Passive` & `Enforcement`), `Bank-B POST /executed` rejecting direct calls without `ACCEPTED` or with altered `payment` (`403`/`400`), `Bank-B POST /accept` verifying intent sig before `manualRejection` and ignoring `policy_mode` override when `DEMO_MODE=false`, plus full regression of existing suites.
 3. **Build & Container Verification:**
    - `npm test` and `npm run build` across `trust-agent`, `trust-agent-cloud`, `external-bank`, `Bank-A/proxy`, `Bank-B/proxy`.
    - `npm run build` in `frontend`.
@@ -383,15 +411,16 @@ Follows existing direct-fetch pattern (`getProxyUrl` — no `nginx.conf` changes
 ## 6. Expected File Map
 
 - **Modified:**
-  - `trust-agent/src/crypto.ts` (add `"principal" | "external_executor"` roles)
-  - `trust-agent/src/envelopes.ts` (`PaymentTerms`, `MandateEnvelope`, `ExternalConfirmationEnvelope`, optional fields on `IntentEnvelope` & `ExecutionEnvelope`)
-  - `trust-agent/src/key-registry.ts` (`resolveByKidAt(kid, at)`) & `trust-agent/src/key-registry.test.ts`
-  - `trust-agent/src/trust-proxy.ts` (forward optional `_mandate_hash`, `_mandate`, `_policy_mode` on `/accept`, `_settlement_scenario` on `/executed`; payment = `arguments`)
-  - `trust-agent/src/index.ts` (export new types, builders, `reconcileChain`, `evaluateMandatePolicy`, `toCents`)
-  - `trust-agent-cloud/src/db.ts`, `witness.ts`, `server.ts` (generalized hash-chained evidence + `/evidence` + `/reconcile-report/:traceId`; `/co-sign` uses `resolveByKidAt`) & `trust-agent-cloud/src/server.test.ts`
-  - `Bank-A/proxy/src/server.ts` (principal keypair + `POST /payment-demo`) & `Bank-A/proxy/src/server.test.ts`, `Bank-A/proxy/src/server-witness.test.ts`
-  - `Bank-B/proxy/src/server.ts` (deterministic mandate evaluation in `/accept`, witness evidence + awaited `external-bank /settle` call in `/executed`) & `Bank-B/proxy/src/server.test.ts`
-  - `frontend/src/hooks/useSSE.tsx`, `components/HandshakeVisualizer.tsx`, `components/DisputeConsole.tsx` (adds the `Reconcile` tab entry only)
+  - `trust-agent/src/crypto.ts` (`SignerRole` with `"principal" | "external_executor"`)
+  - `trust-agent/src/key-registry.ts` (role binding, reject rotation of revoked DID, numeric ms comparison, `exportEpochs`/`loadEpochs`)
+  - `trust-agent/src/co-sign.ts` (distinct proxy DIDs + `target.did` binding in `verifyHandshake`)
+  - `trust-agent/src/envelopes.ts` (`PaymentTerms`, `validatePaymentTerms`, `toCents`, `MandateEnvelope`, `ExternalConfirmationEnvelope`, optional fields on `IntentEnvelope` & `ExecutionEnvelope`)
+  - `trust-agent/src/trust-proxy.ts` (forward optional `_mandate_hash`, `_payment`, `_mandate`, `_policy_mode`, `_settlement_scenario`; verify intent sig/TTL/nonce before `manualRejection`)
+  - `trust-agent/src/index.ts` (export new types, builders, validators, `reconcileChain`, `evaluateMandatePolicy`)
+  - `trust-agent-cloud/src/db.ts`, `witness.ts`, `server.ts` (durable `key_epochs`, generalized hash-chained evidence, atomic `coSign`, `/evidence`, `/reconcile-report/:traceId`, `DEMO_MODE` gate)
+  - `Bank-A/proxy/src/server.ts` (principal keypair + `POST /payment-demo`)
+  - `Bank-B/proxy/src/server.ts` (`"execute_payment"` in `allowedTools`, deterministic mandate evaluation + single-use tracking in `/accept`, hardened `/executed` + single counter-sign + witness evidence + `external-bank /settle`, `DEMO_MODE` gate)
+  - `frontend/src/hooks/useSSE.tsx`, `components/HandshakeVisualizer.tsx`, `components/DisputeConsole.tsx`
   - `docker-compose.yml`, `.env.example`
 - **Created:**
   - `trust-agent/src/reconcile.ts` & `trust-agent/src/reconcile.test.ts`
