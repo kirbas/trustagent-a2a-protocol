@@ -7,13 +7,14 @@ import request from "supertest";
 import type { Express } from "express";
 import { generateKeyPair, buildAcceptanceReceipt, buildCoSignReceipt, signEnvelope } from "@trustagentai/a2a-core";
 import type { IntentEnvelope } from "@trustagentai/a2a-core";
-import { buildServer } from "./server.js";
+import { buildServer, type ServerConfig } from "./server.js";
 import { jsonResponse, installFetch } from "./test-fetch-mock.js";
 
 const KEK = "c".repeat(64);
 
 async function freshApp(
-  handlers: Record<string, (opts?: { body?: string }) => Response | Promise<Response>> = {}
+  handlers: Record<string, (opts?: { body?: string }) => Response | Promise<Response>> = {},
+  configOverrides: Partial<ServerConfig> = {}
 ): Promise<Express> {
   installFetch(handlers);
   const { app } = await buildServer({
@@ -22,6 +23,7 @@ async function freshApp(
     keystorePath: join(tmpdir(), `bank-a-server-keystore-${randomUUID()}.json`),
     principalKeystorePath: join(tmpdir(), `bank-a-server-principal-${randomUUID()}.json`),
     keystoreKek: KEK,
+    ...configOverrides,
   });
   return app;
 }
@@ -68,13 +70,19 @@ describe("trigger / reset lifecycle", () => {
     expect((await request(app).get("/trigger-status").expect(200)).body).toEqual({ triggered: false });
   });
 
-  it("clears envelopes and resets the triggered flag on /reset", async () => {
-    const app = await freshApp();
+  it("clears envelopes and resets the triggered flag on /reset when demoMode is enabled", async () => {
+    const app = await freshApp({}, { demoMode: true });
     await request(app).post("/trigger").expect(200);
 
     await request(app).post("/reset").expect(200);
     expect((await request(app).get("/trigger-status").expect(200)).body).toEqual({ triggered: false });
     expect((await request(app).get("/envelopes").expect(200)).body).toEqual([]);
+  });
+
+  it("returns 403 on /reset when demoMode is disabled", async () => {
+    const app = await freshApp({}, { demoMode: false });
+    const res = await request(app).post("/reset").expect(403);
+    expect(res.body.error).toMatch(/DEMO_MODE/);
   });
 });
 

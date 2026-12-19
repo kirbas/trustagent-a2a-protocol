@@ -13,7 +13,7 @@ import {
   signEnvelope,
 } from "@trustagentai/a2a-core";
 import type { KeyPair, IntentEnvelope, AcceptanceReceipt } from "@trustagentai/a2a-core";
-import { initDb, clearCoSigns, getCoSignChain, verifyCoSignChain } from "./db.js";
+import { initDb, clearCoSigns, getCoSignChain, verifyCoSignChain, appendEvidence } from "./db.js";
 import { CoSignService } from "./witness.js";
 
 const KEK = "a".repeat(64); // 32-byte hex, test-only
@@ -221,5 +221,30 @@ describe("witness durable key (Delta #1 reuse)", () => {
     expect(Buffer.from(second.publicKey).toString("hex")).toBe(
       Buffer.from(first.publicKey).toString("hex")
     );
+  });
+});
+
+describe("malformed persisted field guards", () => {
+  it("handles non-string intent.mandate_hash in getReconciliationReport without throwing", async () => {
+    const h = await makeHandshake();
+    const { svc } = await serviceWith(h);
+    const malformedIntent = { ...h.intent, mandate_hash: { bad: true } as unknown as string };
+    appendEvidence(h.intent.trace_id, "INTENT", malformedIntent as unknown as Record<string, unknown>, malformedIntent.signatures);
+
+    const report = await svc.getReconciliationReport(h.intent.trace_id);
+    expect(report).not.toBeNull();
+    expect(report!.verdict).toBe("DIVERGENCE_DETECTED");
+    expect(report!.reason_code).toBe("MANDATE_MISSING");
+  });
+
+  it("handles non-array and non-object signatures in appendEvidence sigFingerprint without throwing", () => {
+    const traceId = `urn:uuid:${randomUUID()}`;
+    const payload = { envelope_type: "ExecutionEnvelope", trace_id: traceId };
+    const first = appendEvidence(traceId, "EXECUTION", payload, [null, "bad", { kid: "k", role: "proxy", value: "v" }]);
+    expect(first.created).toBe(true);
+    const same = appendEvidence(traceId, "EXECUTION", payload, [null, "bad", { kid: "k", role: "proxy", value: "v" }]);
+    expect(same.conflict).toBe(false);
+    const diff = appendEvidence(traceId, "EXECUTION", payload, "not-an-array" as unknown as unknown[]);
+    expect(diff.conflict).toBe(true);
   });
 });

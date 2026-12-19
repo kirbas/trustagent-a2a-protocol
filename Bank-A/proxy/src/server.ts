@@ -212,7 +212,12 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
     res.json({ ok: true });
   });
 
+  // TODO(security): unauthenticated demo endpoint — gated behind DEMO_MODE=true; add service auth before production.
   app.post("/reset", (_req, res) => {
+    if (!demoMode) {
+      res.status(403).json({ error: "Reset requires DEMO_MODE=true" });
+      return;
+    }
     triggered = false;
     clearEnvelopes();
     sseBus.broadcast("demo-reset", { ts: new Date().toISOString() });

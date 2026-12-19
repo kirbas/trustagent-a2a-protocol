@@ -352,8 +352,9 @@ export class CoSignService {
     const externalRow = byType.get("EXTERNAL_CONFIRMATION");
 
     const intent = intentRow?.payload as unknown as IntentEnvelope | undefined;
-    const mandateRow = intent?.mandate_hash ? getMandateByHash(intent.mandate_hash) : null;
-    const firstTrace = intent?.mandate_hash ? getFirstTraceForMandate(intent.mandate_hash) : null;
+    const mandateHash = typeof intent?.mandate_hash === "string" ? intent.mandate_hash : null;
+    const mandateRow = mandateHash ? getMandateByHash(mandateHash) : null;
+    const firstTrace = mandateHash ? getFirstTraceForMandate(mandateHash) : null;
 
     return reconcileChain({
       traceId,

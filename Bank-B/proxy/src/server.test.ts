@@ -902,4 +902,33 @@ describe("Mandate enforcement & hardened /executed", () => {
     expect(calls.some((c) => c.url.endsWith("/settle"))).toBe(false);
     expect(calls.some((c) => c.url.endsWith("/evidence") && c.body?.envelope?.envelope_type === "ExecutionEnvelope")).toBe(false);
   });
+
+  it("posts FAILED ExecutionEnvelope to /evidence without calling /settle", async () => {
+    const { app, calls, proxyAKey, mandate, mandateHash } = await setupMandateApp({ demoMode: true });
+    const intent = await makePaymentIntent(proxyAKey, mandateHash, honestPay);
+    const acc = await request(app)
+      .post("/accept")
+      .send({ intent, estimated_cost_usd: 4800, mandate, policy_mode: "enforcement" })
+      .expect(200);
+
+    const failedExec = await buildExecutionEnvelope({
+      intentEnvelope: intent,
+      acceptanceReceipt: acc.body.acceptance,
+      status: "FAILED",
+      outputData: { error: "bank timeout" },
+      proxyKey: proxyAKey,
+      payment: honestPay,
+    });
+    const res = await request(app).post("/executed").send({ execution: failedExec }).expect(200);
+    expect(res.body.execution.status).toBe("FAILED");
+    expect(
+      calls.some(
+        (c) =>
+          c.url.endsWith("/evidence") &&
+          c.body?.envelope?.envelope_type === "ExecutionEnvelope" &&
+          c.body.envelope.status === "FAILED"
+      )
+    ).toBe(true);
+    expect(calls.some((c) => c.url.endsWith("/settle"))).toBe(false);
+  });
 });

@@ -816,4 +816,30 @@ describe("evaluateMandatePolicy", () => {
     expect(evalRes.reasonCode).toBe("INTENT_MISMATCH");
     expect(evalRes.diffs.some((d) => d.field === "args_hash")).toBe(true);
   });
+
+  it("fails closed without throwing when envelope signatures are malformed", async () => {
+    const f = await setupFixture();
+    const badSigs = "not-an-array" as unknown as typeof f.mandate.signatures;
+    const mixedSigs = [null, 42, { role: "proxy", kid: 123 }] as unknown as typeof f.execution.signatures;
+
+    const rMalformed = await reconcileChain({
+      traceId: f.intent.trace_id,
+      mandate: { ...f.mandate, signatures: badSigs },
+      intent: { ...f.intent, signatures: mixedSigs },
+      acceptance: { ...f.acceptance, signatures: mixedSigs },
+      execution: { ...f.execution, signatures: mixedSigs },
+      externalConfirmation: { ...f.externalConfirmation, signatures: badSigs },
+      resolveKey: f.resolveKey,
+      trustedExternalExecutorDids: TRUSTED_EXECUTORS,
+      observedAt: f.observedAt,
+    });
+    expect(rMalformed.verdict).toBe("DIVERGENCE_DETECTED");
+    expect(rMalformed.first_divergence_stage).toBe("MANDATE");
+    expect(rMalformed.reason_code).toBe("MANDATE_INVALID_SIGNATURE");
+    expect(rMalformed.stages.every((s) => s.signature_valid === false)).toBe(true);
+
+    const polRes = await evaluateMandatePolicy({ ...f.mandate, signatures: badSigs }, f.intent, f.resolveKey, f.observedAt.intent);
+    expect(polRes.valid).toBe(false);
+    expect(polRes.reasonCode).toBe("MANDATE_INVALID_SIGNATURE");
+  });
 });

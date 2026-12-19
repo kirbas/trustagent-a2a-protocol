@@ -45,10 +45,14 @@ function assertPositiveMoney(v: unknown, field: string): number {
     throw new Error(`Invalid ${field}: must be finite number in (0, ${MAX_PAYMENT_USD}]`);
   }
   const scaled = v * 100;
-  if (Math.abs(scaled - Math.round(scaled)) > 1e-6) {
+  const cents = Math.round(scaled);
+  if (Math.abs(scaled - cents) > 1e-6) {
     throw new Error(`Invalid ${field}: at most 2 decimal places allowed`);
   }
-  return Math.round(scaled) / 100;
+  if (cents <= 0) {
+    throw new Error(`Invalid ${field}: must be at least 0.01`);
+  }
+  return cents / 100;
 }
 
 function assertStrictObject(

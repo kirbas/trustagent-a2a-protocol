@@ -150,6 +150,14 @@ function tryOrNull<T>(fn: () => T): T | null {
   }
 }
 
+function safeSignatures(envelope: { signatures?: unknown } | undefined): SignatureBlock[] {
+  if (!Array.isArray(envelope?.signatures)) return [];
+  return envelope.signatures.filter(
+    (s): s is SignatureBlock =>
+      s !== null && typeof s === "object" && !Array.isArray(s) && typeof (s as SignatureBlock).kid === "string"
+  );
+}
+
 function makeStage(
   stage: ReconciliationStageName,
   status: StageReport["status"],
@@ -215,7 +223,7 @@ const compareExact = (a: PaymentTerms, b: PaymentTerms) =>
 async function verifyMandateBasics(mandate: MandateEnvelope, atTimestamp: string | undefined, resolveKey: ReconciliationKeyResolver) {
   const validType = mandate?.envelope_type === "MandateEnvelope";
   const scope = validType ? tryOrNull(() => validateMandateScope(mandate.scope)) : null;
-  const sig = mandate?.signatures?.find((s) => s.role === "principal");
+  const sig = safeSignatures(mandate).find((s) => s.role === "principal");
   const sigValid =
     validType &&
     typeof mandate.principal?.did === "string" &&
@@ -311,7 +319,7 @@ export async function reconcileChain(input: ReconcileChainInput): Promise<Reconc
     const basics = await verifyMandateBasics(mandate, observedAt.mandate ?? mandate.timestamp, resolveKey);
     mandateScope = basics.validTypeAndScope && basics.sigValid && basics.mandateHash ? basics.scope : null;
     mandateHash = basics.mandateHash;
-    const signerKid = basics.sig?.kid ?? mandate.signatures?.[0]?.kid ?? null;
+    const signerKid = basics.sig?.kid ?? safeSignatures(mandate)[0]?.kid ?? null;
     const expiryCheckTs = observedAt.intent ?? intent?.timestamp;
 
     if (!basics.validTypeAndScope || !basics.sigValid || !mandateHash) {
@@ -352,8 +360,9 @@ export async function reconcileChain(input: ReconcileChainInput): Promise<Reconc
   if (!intent) {
     intentStage = makeStage("INTENT", "MISSING", "Intent envelope is missing");
   } else {
-    const sig = intent.signatures?.find((s) => s.role === "proxy");
-    const signerKid = sig?.kid ?? intent.signatures?.[0]?.kid ?? null;
+    const sigs = safeSignatures(intent);
+    const sig = sigs.find((s) => s.role === "proxy");
+    const signerKid = sig?.kid ?? sigs[0]?.kid ?? null;
     const validMeta = intent.envelope_type === "IntentEnvelope" && intent.trace_id === traceId;
     const sigValid = validMeta && (await verifySingleSig(intent as unknown as Record<string, unknown>, sig, "proxy", undefined, observedAt.intent ?? intent.timestamp, resolveKey));
     intentHash = validMeta ? tryOrNull(() => computeEnvelopeHash(intent as unknown as Record<string, unknown>)) : null;
@@ -387,8 +396,9 @@ export async function reconcileChain(input: ReconcileChainInput): Promise<Reconc
   if (!acceptance) {
     acceptanceStage = makeStage("ACCEPTANCE", "MISSING", "Acceptance receipt is missing");
   } else {
-    const sig = acceptance.signatures?.find((s) => s.role === "proxy");
-    const signerKid = sig?.kid ?? acceptance.signatures?.[0]?.kid ?? null;
+    const sigs = safeSignatures(acceptance);
+    const sig = sigs.find((s) => s.role === "proxy");
+    const signerKid = sig?.kid ?? sigs[0]?.kid ?? null;
     const validMeta = acceptance.envelope_type === "AcceptanceReceipt" && acceptance.trace_id === traceId && (acceptance.decision === "ACCEPTED" || acceptance.decision === "REJECTED");
     const distinctSigner = Boolean(sig && intentProxyDid && didFromKid(sig.kid) !== intentProxyDid);
     const sigValid = validMeta && distinctSigner && (await verifySingleSig(acceptance as unknown as Record<string, unknown>, sig, "proxy", expectedTargetDid, observedAt.acceptance ?? acceptance.timestamp, resolveKey));
@@ -421,7 +431,8 @@ export async function reconcileChain(input: ReconcileChainInput): Promise<Reconc
     executionStage = makeStage("EXECUTION", "MISSING", "Execution envelope is missing");
   } else {
     const execTs = observedAt.execution ?? execution.timestamp;
-    const proxySigs = execution.signatures?.filter((s) => s.role === "proxy") ?? [];
+    const sigs = safeSignatures(execution);
+    const proxySigs = sigs.filter((s) => s.role === "proxy");
     const sigA = intentProxyDid ? proxySigs.find((s) => didFromKid(s.kid) === intentProxyDid) : undefined;
     const sigB = expectedTargetDid ? proxySigs.find((s) => didFromKid(s.kid) === expectedTargetDid) : undefined;
     const distinctDids = Boolean(intentProxyDid && expectedTargetDid && intentProxyDid !== expectedTargetDid);
@@ -429,7 +440,7 @@ export async function reconcileChain(input: ReconcileChainInput): Promise<Reconc
     const sigAValid = distinctDids && (await verifySingleSig(execObj, sigA, "proxy", intentProxyDid ?? undefined, execTs, resolveKey));
     const sigBValid = distinctDids && (await verifySingleSig(execObj, sigB, "proxy", expectedTargetDid, execTs, resolveKey));
     const bothValid = sigAValid && sigBValid;
-    const signerKid = [sigA?.kid, sigB?.kid].filter(Boolean).join(", ") || execution.signatures?.[0]?.kid || null;
+    const signerKid = [sigA?.kid, sigB?.kid].filter(Boolean).join(", ") || sigs[0]?.kid || null;
     const validMeta = execution.envelope_type === "ExecutionEnvelope" && execution.trace_id === traceId;
 
     if (!validMeta || !bothValid) {
@@ -469,8 +480,9 @@ export async function reconcileChain(input: ReconcileChainInput): Promise<Reconc
   if (!externalConfirmation) {
     externalStage = makeStage("EXTERNAL_SETTLEMENT", "MISSING", "No external bank confirmation received");
   } else {
-    const sig = externalConfirmation.signatures?.find((s) => s.role === "external_executor");
-    const signerKid = sig?.kid ?? externalConfirmation.signatures?.[0]?.kid ?? null;
+    const sigs = safeSignatures(externalConfirmation);
+    const sig = sigs.find((s) => s.role === "external_executor");
+    const signerKid = sig?.kid ?? sigs[0]?.kid ?? null;
     const trustedExecutor = typeof externalConfirmation.executor_did === "string" && trustedExternalExecutorDids.has(externalConfirmation.executor_did);
     const sigValid = trustedExecutor && (await verifySingleSig(externalConfirmation as unknown as Record<string, unknown>, sig, "external_executor", externalConfirmation.executor_did, observedAt.external ?? externalConfirmation.timestamp, resolveKey));
     const validMeta = externalConfirmation.envelope_type === "ExternalConfirmationEnvelope" && externalConfirmation.trace_id === traceId && VALID_SETTLEMENT_STATUSES.has(externalConfirmation.settlement_status);

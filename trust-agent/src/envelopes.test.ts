@@ -217,6 +217,8 @@ describe("PaymentTerms, MandateEnvelope & ExternalConfirmationEnvelope", () => {
     expect(toCents(4800.25)).toBe(480025);
     expect(() => validatePaymentTerms({ recipient: "Acme", account: "ACC-A-001", amount_usd: 4800, currency: "USD", override_account: "EVIL" })).toThrow(/unexpected/i);
     expect(() => validatePaymentTerms({ recipient: "Acme", account: "ACC-A-001", amount_usd: 0, currency: "USD" })).toThrow(/amount/i);
+    expect(() => validatePaymentTerms({ recipient: "Acme", account: "ACC-A-001", amount_usd: 1e-9, currency: "USD" })).toThrow(/0\.01/);
+    expect(() => toCents(1e-9)).toThrow(/0\.01/);
     expect(() => validatePaymentTerms({ recipient: "Acme", account: "ACC-A-001", amount_usd: 10.123, currency: "USD" })).toThrow(/decimal/i);
     expect(() => validatePaymentTerms({ recipient: "Acme", account: "ACC-A-001", amount_usd: 10, currency: "BTC" })).toThrow(/currency/i);
   });

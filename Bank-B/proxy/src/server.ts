@@ -675,7 +675,7 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
 
       if (dualSigned.payment) {
         await postWitnessEvidence(dualSigned);
-        if (externalBankUrl) {
+        if (externalBankUrl && dualSigned.status === "COMPLETED") {
           try {
             const settleResp = await fetch(`${externalBankUrl}/settle`, {
               method: "POST",

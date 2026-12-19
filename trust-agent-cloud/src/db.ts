@@ -163,11 +163,13 @@ function evidenceRowId(traceId: string, type: EvidenceType): string {
   return `${traceId}:${type.toLowerCase()}`;
 }
 
-function sigFingerprint(sigs: readonly unknown[]): string {
+function sigFingerprint(sigs: unknown): string {
+  if (!Array.isArray(sigs)) return `invalid:${JSON.stringify(sigs)}`;
   return sigs
     .map((s) => {
-      const b = s as { kid: string; role: string; value: string };
-      return `${b.kid}:${b.role}:${b.value}`;
+      if (!s || typeof s !== "object" || Array.isArray(s)) return `invalid:${JSON.stringify(s)}`;
+      const b = s as { kid?: unknown; role?: unknown; value?: unknown };
+      return `${String(b.kid)}:${String(b.role)}:${String(b.value)}`;
     })
     .sort()
     .join("|");
