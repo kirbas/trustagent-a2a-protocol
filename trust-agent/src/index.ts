@@ -14,3 +14,4 @@ export * from "./worm-store.js";
 export * from "./key-registry.js";
 export * from "./degraded-mode.js";
 export * from "./blob-store-sql.js";
+export * from "./reconcile.js";
