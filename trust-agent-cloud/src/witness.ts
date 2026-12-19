@@ -16,11 +16,13 @@ import {
   reconcileChain,
   validateMandateScope,
   validatePaymentTerms,
+  VALID_SETTLEMENT_STATUSES,
   didFromKid,
   KeyRegistry,
   VALID_SIGNER_ROLES,
   type KeyEpoch,
   type SignerRole,
+  type SettlementStatus,
   type MandateEnvelope,
   type IntentEnvelope,
   type AcceptanceReceipt,
@@ -95,7 +97,7 @@ function assertNonEmptyString(v: unknown, field: string): string {
 
 export class CoSignService {
   /** Append-only key-transparency registry (Delta #6), backed by SQLite key_epochs. */
-  private readonly registry = new KeyRegistry();
+  private registry = new KeyRegistry();
 
   constructor(
     private readonly witnessKey: KeyPair,
@@ -104,6 +106,17 @@ export class CoSignService {
     ])
   ) {
     this.registry.loadEpochs(loadKeyEpochs());
+  }
+
+  private persistEpochs(): void {
+    try {
+      saveKeyEpochs(this.registry.exportEpochs());
+    } catch (err) {
+      const fresh = new KeyRegistry();
+      fresh.loadEpochs(loadKeyEpochs());
+      this.registry = fresh;
+      throw err;
+    }
   }
 
   /**
@@ -133,12 +146,10 @@ export class CoSignService {
     try {
       await this.registry.registerByKid(kid, publicKeyHex, endorsement, effectiveTimestamp, role);
     } catch (err) {
-      if (String(err).includes("cannot rotate revoked DID")) {
-        throw new EvidenceHttpError(403, String(err));
-      }
-      throw err;
+      const status = String(err).includes("cannot rotate revoked DID") ? 403 : 400;
+      throw new EvidenceHttpError(status, String(err));
     }
-    saveKeyEpochs(this.registry.exportEpochs());
+    this.persistEpochs();
   }
 
   /**
@@ -151,8 +162,12 @@ export class CoSignService {
     timestamp: string = new Date().toISOString()
   ): Promise<void> {
     assertFreshTimestamp(timestamp, "revocation");
-    await this.registry.revokeByKid(kid, endorsement, timestamp);
-    saveKeyEpochs(this.registry.exportEpochs());
+    try {
+      await this.registry.revokeByKid(kid, endorsement, timestamp);
+    } catch (err) {
+      throw new EvidenceHttpError(400, String(err));
+    }
+    this.persistEpochs();
   }
 
   /** Full key-epoch history for a DID (identified by any of its kids) — the transparency log. */
@@ -178,9 +193,13 @@ export class CoSignService {
     }
 
     const nowIso = new Date().toISOString();
-    await verifyHandshake(intent, acceptance, (kid) =>
-      this.registry.resolveActiveByKid(kid, nowIso, "proxy")
-    );
+    try {
+      await verifyHandshake(intent, acceptance, (kid) =>
+        this.registry.resolveActiveByKid(kid, nowIso, "proxy")
+      );
+    } catch (err) {
+      throw new EvidenceHttpError(400, String(err));
+    }
     const receipt = await buildCoSignReceipt(intent, acceptance, this.witnessKey);
     try {
       const { seq, prev_hash } = appendCoSignAtomic(intent, acceptance, receipt);
@@ -253,18 +272,19 @@ export class CoSignService {
       const sig = signatures.find((s) => s?.role === "proxy");
       const signerDid = await this.verifyRoleSig(env, sig, "proxy", nowIso);
       const intentRow = getEvidenceByTrace(traceId).find((r) => r.type === "INTENT");
-      if (intentRow) {
-        const intentSigs = Array.isArray(intentRow.payload.signatures)
-          ? (intentRow.payload.signatures as SignatureBlock[])
-          : [];
-        const intentSig = intentSigs.find((s) => s?.role === "proxy");
-        const targetDid = (intentRow.payload.target as { did?: string } | undefined)?.did;
-        if (targetDid && signerDid !== targetDid) {
-          throw new EvidenceHttpError(403, `acceptance signer DID ${signerDid} does not match intent.target.did`);
-        }
-        if (intentSig?.kid && signerDid === didFromKid(intentSig.kid)) {
-          throw new EvidenceHttpError(403, "acceptance cannot be signed by the intent signer DID");
-        }
+      if (!intentRow) {
+        throw new EvidenceHttpError(400, "INTENT must be recorded before ACCEPTANCE");
+      }
+      const intentSigs = Array.isArray(intentRow.payload.signatures)
+        ? (intentRow.payload.signatures as SignatureBlock[])
+        : [];
+      const intentSig = intentSigs.find((s) => s?.role === "proxy");
+      const targetDid = (intentRow.payload.target as { did?: string } | undefined)?.did;
+      if (targetDid && signerDid !== targetDid) {
+        throw new EvidenceHttpError(403, `acceptance signer DID ${signerDid} does not match intent.target.did`);
+      }
+      if (intentSig?.kid && signerDid === didFromKid(intentSig.kid)) {
+        throw new EvidenceHttpError(403, "acceptance cannot be signed by the intent signer DID");
       }
     } else if (type === "EXECUTION") {
       traceId = assertNonEmptyString(env.trace_id, "trace_id");
@@ -277,22 +297,29 @@ export class CoSignService {
         throw new EvidenceHttpError(403, "ExecutionEnvelope requires valid proxy signatures from two distinct DIDs");
       }
       const intentRow = getEvidenceByTrace(traceId).find((r) => r.type === "INTENT");
-      if (intentRow) {
-        const intentSigs = Array.isArray(intentRow.payload.signatures)
-          ? (intentRow.payload.signatures as SignatureBlock[])
-          : [];
-        const intentSig = intentSigs.find((s) => s?.role === "proxy");
-        const targetDid = (intentRow.payload.target as { did?: string } | undefined)?.did;
-        if (intentSig?.kid && !verifiedDids.has(didFromKid(intentSig.kid))) {
-          throw new EvidenceHttpError(403, "ExecutionEnvelope missing intent proxy DID signature");
-        }
-        if (targetDid && !verifiedDids.has(targetDid)) {
-          throw new EvidenceHttpError(403, "ExecutionEnvelope missing intent.target.did proxy signature");
-        }
+      if (!intentRow) {
+        throw new EvidenceHttpError(400, "INTENT must be recorded before EXECUTION");
+      }
+      const intentSigs = Array.isArray(intentRow.payload.signatures)
+        ? (intentRow.payload.signatures as SignatureBlock[])
+        : [];
+      const intentSig = intentSigs.find((s) => s?.role === "proxy");
+      const targetDid = (intentRow.payload.target as { did?: string } | undefined)?.did;
+      if (intentSig?.kid && !verifiedDids.has(didFromKid(intentSig.kid))) {
+        throw new EvidenceHttpError(403, "ExecutionEnvelope missing intent proxy DID signature");
+      }
+      if (targetDid && !verifiedDids.has(targetDid)) {
+        throw new EvidenceHttpError(403, "ExecutionEnvelope missing intent.target.did proxy signature");
       }
     } else {
       traceId = assertNonEmptyString(env.trace_id, "trace_id");
       const executorDid = assertNonEmptyString(env.executor_did, "executor_did");
+      if (
+        typeof env.settlement_status !== "string" ||
+        !VALID_SETTLEMENT_STATUSES.has(env.settlement_status as SettlementStatus)
+      ) {
+        throw new EvidenceHttpError(400, `invalid settlement_status: ${String(env.settlement_status)}`);
+      }
       try {
         validatePaymentTerms(env.settled);
       } catch (err) {

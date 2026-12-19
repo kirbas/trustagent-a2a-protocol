@@ -78,6 +78,16 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
     next();
   });
 
+  const sendRouteError = (res: express.Response, context: string, err: unknown): void => {
+    if (err instanceof EvidenceHttpError) {
+      console.warn(`[trust-agent-cloud] ${context} refused (${err.status}): ${err.message}`);
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    console.error(`[trust-agent-cloud] ${context} failed`, err);
+    res.status(500).json({ error: "Internal server error" });
+  };
+
   app.get("/health", (_req, res) =>
     res.json({ ok: true, witness_kid: witnessKey.kid })
   );
@@ -107,9 +117,7 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
       console.log(`[trust-agent-cloud] registered peer key: ${kid}`);
       res.json({ ok: true });
     } catch (err) {
-      const status = err instanceof EvidenceHttpError ? err.status : 400;
-      console.warn(`[trust-agent-cloud] key registration refused for ${kid}`, err);
-      res.status(status).json({ error: String(err) });
+      sendRouteError(res, `key registration for ${kid}`, err);
     }
   });
 
@@ -130,9 +138,7 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
       console.log(`[trust-agent-cloud] revoked key: ${kid}`);
       res.json({ ok: true });
     } catch (err) {
-      const status = err instanceof EvidenceHttpError ? err.status : 400;
-      console.warn(`[trust-agent-cloud] key revocation refused for ${kid}`, err);
-      res.status(status).json({ error: String(err) });
+      sendRouteError(res, `key revocation for ${kid}`, err);
     }
   });
 
@@ -162,9 +168,7 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
       );
       res.json({ cosign_receipt: receipt, seq, prev_hash, idempotent });
     } catch (err) {
-      const status = err instanceof EvidenceHttpError ? err.status : 400;
-      console.warn(`[trust-agent-cloud] REFUSED ${intent.trace_id} — ${err}`);
-      res.status(status).json({ error: String(err) });
+      sendRouteError(res, `co-sign for ${intent.trace_id}`, err);
     }
   });
 
@@ -179,10 +183,7 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
       const result = await service.ingestEvidence(envelope);
       res.json(result);
     } catch (err) {
-      const status = err instanceof EvidenceHttpError ? err.status : 400;
-      const message = err instanceof EvidenceHttpError ? err.message : "invalid evidence envelope";
-      console.warn(`[trust-agent-cloud] evidence refused (${status}): ${err}`);
-      res.status(status).json({ error: message });
+      sendRouteError(res, "evidence ingestion", err);
     }
   });
 
@@ -196,8 +197,7 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
       }
       res.json(report);
     } catch (err) {
-      console.warn(`[trust-agent-cloud] reconcile failed for ${req.params.traceId}`, err);
-      res.status(500).json({ error: "reconciliation failed" });
+      sendRouteError(res, `reconcile for ${req.params.traceId}`, err);
     }
   });
 

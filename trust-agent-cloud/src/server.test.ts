@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { mkdtempSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -19,6 +19,7 @@ import {
 } from "@trustagentai/a2a-core";
 import type { KeyPair } from "@trustagentai/a2a-core";
 import { buildServer } from "./server.js";
+import * as db from "./db.js";
 
 const KEK = "b".repeat(64); // 32-byte hex, test-only
 
@@ -503,5 +504,81 @@ describe("evidence ingestion, reconciliation & durable keys", () => {
     const staleRevokeTs = new Date(Date.now() - 10 * 60_000).toISOString();
     const staleRevokeSig = await signEnvelope({ did: "did:workload:bank-c-proxy", revoke_kid: proxyC.kid, timestamp: staleRevokeTs }, proxyC, "proxy");
     await request(app).post("/revoke-key").send({ kid: proxyC.kid, endorsement: staleRevokeSig, timestamp: staleRevokeTs }).expect(400);
+  });
+
+  it("blocks out-of-order ACCEPTANCE/EXECUTION, invalid settlement_status, and rolls back registry without leaking DB errors", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "witness-r1-"));
+    const { app } = await buildServer({
+      dbPath: join(dir, "w.db"),
+      keystorePath: join(dir, "w.json"),
+      keystoreKek: "e".repeat(64),
+      trustedExternalExecutorDids: ["did:bank:external-clearing"],
+    });
+    const proxyA = await generateKeyPair("did:workload:bank-a-proxy#key-1");
+    const proxyB = await generateKeyPair("did:workload:bank-b-proxy#key-1");
+    const proxyUnsaved = await generateKeyPair("did:workload:bank-z-proxy#key-1");
+    await request(app).post("/register-key").send({ kid: proxyA.kid, publicKeyHex: Buffer.from(proxyA.publicKey).toString("hex"), role: "proxy" }).expect(200);
+    await request(app).post("/register-key").send({ kid: proxyB.kid, publicKeyHex: Buffer.from(proxyB.publicKey).toString("hex"), role: "proxy" }).expect(200);
+
+    // Out-of-order ACCEPTANCE and EXECUTION (no INTENT stored for trace_id) return 400
+    const payment = { recipient: "Acme Corp", account: "ACC-A-001", amount_usd: 100, currency: "USD" };
+    const { envelope: unseenIntent } = await buildIntentEnvelope({
+      initiatorDid: "did:workload:bank-a-agent", vcRef: "vc:1", targetDid: "did:workload:bank-b-proxy",
+      mcpDeploymentId: "did:workload:bank-b-proxy", toolName: "execute_payment",
+      toolSchemaHash: "h", mcpSessionId: "s", args: payment, proxyKey: proxyA, payment,
+    });
+    const orphanAccept = await buildAcceptanceReceipt({ intentEnvelope: unseenIntent, policyEvalInput: { decision: "ACCEPTED" }, proxyKey: proxyB });
+    await request(app).post("/evidence").send({ envelope: orphanAccept }).expect(400);
+    const orphanExecA = await buildExecutionEnvelope({ intentEnvelope: unseenIntent, acceptanceReceipt: orphanAccept, status: "COMPLETED", outputData: { ok: true }, proxyKey: proxyA, payment });
+    const orphanExecSigB = await signEnvelope(orphanExecA as unknown as Record<string, unknown>, proxyB, "proxy");
+    await request(app).post("/evidence").send({ envelope: { ...orphanExecA, signatures: [...orphanExecA.signatures, orphanExecSigB] } }).expect(400);
+
+    // Invalid settlement_status on ExternalConfirmationEnvelope returns 400
+    await request(app).post("/evidence").send({
+      envelope: {
+        envelope_type: "ExternalConfirmationEnvelope",
+        trace_id: unseenIntent.trace_id,
+        executor_did: "did:bank:external-clearing",
+        settlement_status: "PENDING",
+        settled: payment,
+        signatures: [],
+      },
+    }).expect(400);
+
+    // saveKeyEpochs failure on /register-key returns generic 500 and reloads in-memory registry from disk
+    const saveSpy = vi.spyOn(db, "saveKeyEpochs").mockImplementationOnce(() => {
+      throw new Error("SQLITE_FULL: database or disk is full");
+    });
+    const regFail = await request(app)
+      .post("/register-key")
+      .send({ kid: proxyUnsaved.kid, publicKeyHex: Buffer.from(proxyUnsaved.publicKey).toString("hex"), role: "proxy" })
+      .expect(500);
+    expect(regFail.body).toEqual({ error: "Internal server error" });
+    saveSpy.mockRestore();
+    const unsavedHistory = await request(app).get(`/key-history/${encodeURIComponent(proxyUnsaved.kid)}`).expect(200);
+    expect(unsavedHistory.body).toEqual([]);
+
+    // saveKeyEpochs failure on /revoke-key returns generic 500 and leaves epoch open in memory
+    const revokeTs = new Date().toISOString();
+    const revokeEndorsement = await signEnvelope({ did: "did:workload:bank-a-proxy", revoke_kid: proxyA.kid, timestamp: revokeTs }, proxyA, "proxy");
+    const saveSpy2 = vi.spyOn(db, "saveKeyEpochs").mockImplementationOnce(() => {
+      throw new Error("SQLITE_IOERR: disk I/O error");
+    });
+    const revFail = await request(app)
+      .post("/revoke-key")
+      .send({ kid: proxyA.kid, endorsement: revokeEndorsement, timestamp: revokeTs })
+      .expect(500);
+    expect(revFail.body).toEqual({ error: "Internal server error" });
+    saveSpy2.mockRestore();
+    const aHistory = await request(app).get(`/key-history/${encodeURIComponent(proxyA.kid)}`).expect(200);
+    expect(aHistory.body[0].validUntil).toBeNull();
+
+    // Unexpected DB error on /evidence returns generic 500 without leaking raw SQLite message
+    const appendSpy = vi.spyOn(db, "appendEvidence").mockImplementationOnce(() => {
+      throw new Error("SQLITE_CORRUPT: database disk image is malformed");
+    });
+    const evFail = await request(app).post("/evidence").send({ envelope: unseenIntent }).expect(500);
+    expect(evFail.body).toEqual({ error: "Internal server error" });
+    appendSpy.mockRestore();
   });
 });
