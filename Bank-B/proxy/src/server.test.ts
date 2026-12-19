@@ -5,8 +5,14 @@ import { join } from "path";
 import { randomUUID } from "crypto";
 import request from "supertest";
 import type { Express } from "express";
-import { generateKeyPair, buildIntentEnvelope } from "@trustagentai/a2a-core";
-import { buildServer } from "./server.js";
+import {
+  generateKeyPair,
+  buildIntentEnvelope,
+  buildMandateEnvelope,
+  buildExecutionEnvelope,
+  signEnvelope,
+} from "@trustagentai/a2a-core";
+import { buildServer, type ServerConfig } from "./server.js";
 
 const KEK = "e".repeat(64);
 const BANK_A_DID = "did:workload:bank-a-agent";
@@ -62,7 +68,8 @@ function installFetch(handlers: Record<string, (opts?: { body?: string }) => Res
 }
 
 async function freshApp(
-  handlers: Record<string, (opts?: { body?: string }) => Response | Promise<Response>> = {}
+  handlers: Record<string, (opts?: { body?: string }) => Response | Promise<Response>> = {},
+  configOverrides: Partial<ServerConfig> = {}
 ): Promise<{ app: Express; dbPath: string }> {
   installFetch(handlers);
   const dbPath = join(tmpdir(), `bank-b-server-test-${randomUUID()}.db`);
@@ -70,6 +77,7 @@ async function freshApp(
     dbPath,
     keystorePath: join(tmpdir(), `bank-b-server-keystore-${randomUUID()}.json`),
     keystoreKek: KEK,
+    ...configOverrides,
   });
   return { app, dbPath };
 }
@@ -134,6 +142,16 @@ describe("POST /register-peer-key", () => {
       })
       .expect(400);
     expect(res.body.error).toMatch(/timestamp is required/);
+  });
+
+  it("400s when an invalid role is supplied", async () => {
+    const { app } = await freshApp();
+    const key = await generateKeyPair("did:workload:bank-a-proxy#key-1");
+    const res = await request(app)
+      .post("/register-peer-key")
+      .send({ kid: key.kid, publicKeyHex: Buffer.from(key.publicKey).toString("hex"), role: "admin" })
+      .expect(400);
+    expect(res.body.error).toMatch(/role/i);
   });
 
   it("400s when rotating to a new kid with no endorsement", async () => {
@@ -295,13 +313,18 @@ describe("POST /accept and GET /dispute/:id", () => {
 });
 
 describe("POST /reset", () => {
-  it("clears envelopes and re-initializes the ProxyB gateway", async () => {
-    const { app } = await freshApp();
+  it("clears envelopes and re-initializes the ProxyB gateway when demoMode is enabled", async () => {
+    const { app } = await freshApp({}, { demoMode: true });
     const { intent } = await registerProxyAAndBuildIntent(app);
     await request(app).post("/accept").send({ intent, estimated_cost_usd: 10 }).expect(200);
 
     await request(app).post("/reset").expect(200);
     expect((await request(app).get("/envelopes").expect(200)).body).toEqual([]);
+  });
+
+  it("returns 403 when demoMode is disabled", async () => {
+    const { app } = await freshApp({}, { demoMode: false });
+    await request(app).post("/reset").expect(403);
   });
 });
 
@@ -360,11 +383,9 @@ describe("GET /verify/:txHash and /verify-trace/:traceId", () => {
 describe("POST /executed", () => {
   it("dual-signs the execution envelope and persists an EXECUTION record", async () => {
     const { app } = await freshApp();
-    const { intent } = await registerProxyAAndBuildIntent(app);
+    const { intent, proxyAKey } = await registerProxyAAndBuildIntent(app);
     const acceptRes = await request(app).post("/accept").send({ intent, estimated_cost_usd: 10 }).expect(200);
 
-    const { buildExecutionEnvelope, generateKeyPair: genKey } = await import("@trustagentai/a2a-core");
-    const proxyAKey = await genKey("did:workload:bank-a-proxy#key-1");
     const execution = await buildExecutionEnvelope({
       intentEnvelope: intent,
       acceptanceReceipt: acceptRes.body.acceptance,
@@ -382,11 +403,9 @@ describe("POST /executed", () => {
 });
 
 async function seedPendingTrace(app: Express): Promise<string> {
-  const { intent } = await registerProxyAAndBuildIntent(app);
+  const { intent, proxyAKey } = await registerProxyAAndBuildIntent(app);
   const acceptRes = await request(app).post("/accept").send({ intent, estimated_cost_usd: 10 }).expect(200);
 
-  const { buildExecutionEnvelope, generateKeyPair: genKey } = await import("@trustagentai/a2a-core");
-  const proxyAKey = await genKey("did:workload:bank-a-proxy#key-1");
   const execution = await buildExecutionEnvelope({
     intentEnvelope: intent,
     acceptanceReceipt: acceptRes.body.acceptance,
@@ -442,5 +461,343 @@ describe("POST /anchor-now", () => {
 
     await request(app).post("/anchor-now").expect(200);
     await sleep(20);
+  });
+});
+
+describe("Mandate enforcement & hardened /executed", () => {
+  const scope = {
+    tool_name: "execute_payment",
+    recipient: "Acme Corp",
+    account: "ACC-A-001",
+    max_amount_usd: 4800,
+    currency: "USD",
+  };
+  const honestPay = { recipient: "Acme Corp", account: "ACC-A-001", amount_usd: 4800, currency: "USD" };
+  const roguePay = { recipient: "Acme Corp", account: "ACC-ROGUE-999", amount_usd: 4800, currency: "USD" };
+
+  async function setupMandateApp(
+    configOverrides: Partial<ServerConfig> = {},
+    fetchOverride?: (url: string, init?: RequestInit) => Promise<Response>
+  ) {
+    const calls: Array<{ url: string; body: any }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const u = String(url);
+        calls.push({ url: u, body: init?.body ? JSON.parse(String(init.body)) : null });
+        if (fetchOverride) return fetchOverride(u, init);
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      })
+    );
+
+    const dbPath = join(tmpdir(), `bank-b-mandate-${randomUUID()}.db`);
+    const { app } = await buildServer({
+      dbPath,
+      keystorePath: join(tmpdir(), `bank-b-mandate-keystore-${randomUUID()}.json`),
+      keystoreKek: KEK,
+      trustAgentUrl: "http://127.0.0.1:3003",
+      externalBankUrl: "http://127.0.0.1:3004",
+      ...configOverrides,
+    });
+
+    const principalKey = await generateKeyPair("did:principal:bank-a-human#key-1");
+    const proxyAKey = await generateKeyPair("did:workload:bank-a-proxy#key-1");
+    await request(app)
+      .post("/register-peer-key")
+      .send({ kid: principalKey.kid, publicKeyHex: Buffer.from(principalKey.publicKey).toString("hex"), role: "principal" })
+      .expect(200);
+    await request(app)
+      .post("/register-peer-key")
+      .send({ kid: proxyAKey.kid, publicKeyHex: Buffer.from(proxyAKey.publicKey).toString("hex"), role: "proxy" })
+      .expect(200);
+
+    const { envelope: mandate, mandateHash } = await buildMandateEnvelope({
+      principalDid: "did:principal:bank-a-human",
+      authorizedAgentDid: BANK_A_DID,
+      scope,
+      ttlSeconds: 300,
+      principalKey,
+    });
+
+    return { app, calls, proxyAKey, mandate, mandateHash };
+  }
+
+  async function makePaymentIntent(proxyAKey: Awaited<ReturnType<typeof generateKeyPair>>, mandateHash: string, payment = honestPay) {
+    const { envelope } = await buildIntentEnvelope({
+      initiatorDid: BANK_A_DID,
+      vcRef: "vc:1",
+      targetDid: "did:workload:bank-b-proxy",
+      mcpDeploymentId: "did:workload:bank-b-proxy",
+      toolName: "execute_payment",
+      toolSchemaHash: "h",
+      mcpSessionId: "s",
+      args: payment,
+      proxyKey: proxyAKey,
+      mandateHash,
+      payment,
+    });
+    return envelope;
+  }
+
+  it("blocks agent_swap in enforcement without calling LLM, posts INTENT before ACCEPTANCE, blocks /executed bypass, and dispatches /settle on honest flow", async () => {
+    const { app, calls, proxyAKey, mandate, mandateHash } = await setupMandateApp({ demoMode: true });
+
+    // 1. Rogue intent in enforcement -> 400 REJECTED, no LLM call, INTENT posted before ACCEPTANCE
+    const rogueIntent = await makePaymentIntent(proxyAKey, mandateHash, roguePay);
+    const rej = await request(app)
+      .post("/accept")
+      .send({
+        intent: rogueIntent,
+        estimated_cost_usd: 4800,
+        mandate,
+        policy_mode: "enforcement",
+        settlement_scenario: "agent_swap",
+      })
+      .expect(400);
+    expect(rej.body.acceptance?.decision).toBe("REJECTED");
+    expect(calls.some((c) => c.url.includes("/decide"))).toBe(false);
+
+    const evidenceCalls = calls.filter((c) => c.url.endsWith("/evidence"));
+    expect(evidenceCalls).toHaveLength(2);
+    expect(evidenceCalls[0].body.envelope.envelope_type).toBe("IntentEnvelope");
+    expect(evidenceCalls[1].body.envelope.envelope_type).toBe("AcceptanceReceipt");
+    expect(evidenceCalls[1].body.envelope.decision).toBe("REJECTED");
+
+    // 2. Direct /executed bypass after rejection -> 403, no /settle call
+    const settleBefore = calls.filter((c) => c.url.endsWith("/settle")).length;
+    const evidenceBefore = calls.filter((c) => c.url.endsWith("/evidence")).length;
+    const forgedExec = await buildExecutionEnvelope({
+      intentEnvelope: rogueIntent,
+      acceptanceReceipt: rej.body.acceptance,
+      status: "COMPLETED",
+      outputData: {},
+      proxyKey: proxyAKey,
+      payment: roguePay,
+    });
+    await request(app).post("/executed").send({ execution: forgedExec }).expect(403);
+    expect(calls.filter((c) => c.url.endsWith("/settle")).length).toBe(settleBefore);
+    expect(calls.filter((c) => c.url.endsWith("/evidence")).length).toBe(evidenceBefore);
+
+    // 3. Honest intent -> ACCEPTED -> /executed dual-signed once -> posts /evidence & /settle
+    const honestIntent = await makePaymentIntent(proxyAKey, mandateHash, honestPay);
+    const acc = await request(app)
+      .post("/accept")
+      .send({
+        intent: honestIntent,
+        estimated_cost_usd: 4800,
+        mandate,
+        policy_mode: "enforcement",
+        settlement_scenario: "bank_swap",
+      })
+      .expect(200);
+    expect(acc.body.acceptance?.decision).toBe("ACCEPTED");
+
+    const execA = await buildExecutionEnvelope({
+      intentEnvelope: honestIntent,
+      acceptanceReceipt: acc.body.acceptance,
+      status: "COMPLETED",
+      outputData: { ok: true },
+      proxyKey: proxyAKey,
+      payment: honestPay,
+    });
+    const exRes = await request(app).post("/executed").send({ execution: execA }).expect(200);
+    expect(exRes.body.execution.signatures).toHaveLength(2);
+    expect(
+      calls.some(
+        (c) =>
+          c.url.endsWith("/evidence") &&
+          c.body?.envelope?.envelope_type === "ExecutionEnvelope" &&
+          c.body.envelope.signatures.length === 2
+      )
+    ).toBe(true);
+    expect(
+      calls.some(
+        (c) =>
+          c.url.endsWith("/settle") &&
+          c.body.trace_id === honestIntent.trace_id &&
+          c.body.scenario === "bank_swap" &&
+          c.body.payment.account === "ACC-A-001"
+      )
+    ).toBe(true);
+
+    // 4. Re-executing the same accepted handshake is rejected with 403
+    const settleAfterFirst = calls.filter((c) => c.url.endsWith("/settle")).length;
+    await request(app).post("/executed").send({ execution: execA }).expect(403);
+    expect(calls.filter((c) => c.url.endsWith("/settle")).length).toBe(settleAfterFirst);
+  });
+
+  it("allows agent_swap in passive mode when demoMode is true, and ignores passive/scenario overrides when demoMode is false", async () => {
+    const passiveApp = await setupMandateApp({ demoMode: true });
+    const roguePassive = await makePaymentIntent(passiveApp.proxyAKey, passiveApp.mandateHash, roguePay);
+    const passiveRes = await request(passiveApp.app)
+      .post("/accept")
+      .send({
+        intent: roguePassive,
+        estimated_cost_usd: 4800,
+        mandate: passiveApp.mandate,
+        policy_mode: "passive",
+        settlement_scenario: "agent_swap",
+      })
+      .expect(200);
+    expect(passiveRes.body.acceptance?.decision).toBe("ACCEPTED");
+
+    const prodApp = await setupMandateApp({ demoMode: false });
+    const rogueProd = await makePaymentIntent(prodApp.proxyAKey, prodApp.mandateHash, roguePay);
+    const prodRej = await request(prodApp.app)
+      .post("/accept")
+      .send({
+        intent: rogueProd,
+        estimated_cost_usd: 4800,
+        mandate: prodApp.mandate,
+        policy_mode: "passive",
+        settlement_scenario: "bank_swap",
+      })
+      .expect(400);
+    expect(prodRej.body.acceptance?.decision).toBe("REJECTED");
+
+    const honestProd = await makePaymentIntent(prodApp.proxyAKey, prodApp.mandateHash, honestPay);
+    const prodAcc = await request(prodApp.app)
+      .post("/accept")
+      .send({
+        intent: honestProd,
+        estimated_cost_usd: 4800,
+        mandate: prodApp.mandate,
+        policy_mode: "passive",
+        settlement_scenario: "bank_swap",
+      })
+      .expect(200);
+    const execProd = await buildExecutionEnvelope({
+      intentEnvelope: honestProd,
+      acceptanceReceipt: prodAcc.body.acceptance,
+      status: "COMPLETED",
+      outputData: { ok: true },
+      proxyKey: prodApp.proxyAKey,
+      payment: honestPay,
+    });
+    await request(prodApp.app).post("/executed").send({ execution: execProd }).expect(200);
+    expect(
+      prodApp.calls.some((c) => c.url.endsWith("/settle") && c.body.scenario === "honest")
+    ).toBe(true);
+  });
+
+  it("rejects reusing the same mandate_hash on a second trace_id in enforcement mode", async () => {
+    const { app, proxyAKey, mandate, mandateHash } = await setupMandateApp({ demoMode: true });
+    const first = await makePaymentIntent(proxyAKey, mandateHash, honestPay);
+    await request(app)
+      .post("/accept")
+      .send({ intent: first, estimated_cost_usd: 4800, mandate, policy_mode: "enforcement" })
+      .expect(200);
+
+    const second = await makePaymentIntent(proxyAKey, mandateHash, honestPay);
+    const replayRes = await request(app)
+      .post("/accept")
+      .send({ intent: second, estimated_cost_usd: 4800, mandate, policy_mode: "enforcement" })
+      .expect(400);
+    expect(replayRes.body.error).toMatch(/MANDATE_REPLAYED/);
+    expect(replayRes.body.acceptance?.decision).toBe("REJECTED");
+  });
+
+  it("rejects unauthenticated intent with mandate without posting to witness /evidence", async () => {
+    const { app, calls, mandate, mandateHash } = await setupMandateApp({ demoMode: true });
+    const impostorKey = await generateKeyPair("did:workload:bank-a-proxy#key-1");
+    const badIntent = await makePaymentIntent(impostorKey, mandateHash, roguePay);
+    const res = await request(app)
+      .post("/accept")
+      .send({ intent: badIntent, estimated_cost_usd: 4800, mandate, policy_mode: "enforcement" })
+      .expect(400);
+    expect(res.body.acceptance).toBeUndefined();
+    expect(calls.some((c) => c.url.endsWith("/evidence"))).toBe(false);
+  });
+
+  it("rejects /executed with altered payment, wrong signature, hash mismatch, or malformed body without calling /settle", async () => {
+    const { app, calls, proxyAKey, mandate, mandateHash } = await setupMandateApp({ demoMode: true });
+    const intent = await makePaymentIntent(proxyAKey, mandateHash, honestPay);
+    const acc = await request(app)
+      .post("/accept")
+      .send({ intent, estimated_cost_usd: 4800, mandate, policy_mode: "enforcement" })
+      .expect(200);
+
+    // Malformed body
+    await request(app).post("/executed").send({ execution: {} }).expect(400);
+
+    // Wrong Proxy A signature
+    const impostor = await generateKeyPair("did:workload:bank-a-proxy#key-1");
+    const badSigExec = await buildExecutionEnvelope({
+      intentEnvelope: intent,
+      acceptanceReceipt: acc.body.acceptance,
+      status: "COMPLETED",
+      outputData: {},
+      proxyKey: impostor,
+      payment: honestPay,
+    });
+    await request(app).post("/executed").send({ execution: badSigExec }).expect(403);
+
+    // Altered payment terms
+    const alteredExec = await buildExecutionEnvelope({
+      intentEnvelope: intent,
+      acceptanceReceipt: acc.body.acceptance,
+      status: "COMPLETED",
+      outputData: {},
+      proxyKey: proxyAKey,
+      payment: roguePay,
+    });
+    await request(app).post("/executed").send({ execution: alteredExec }).expect(400);
+
+    // Tampered intent_hash
+    const tamperedHash = await buildExecutionEnvelope({
+      intentEnvelope: intent,
+      acceptanceReceipt: acc.body.acceptance,
+      status: "COMPLETED",
+      outputData: {},
+      proxyKey: proxyAKey,
+      payment: honestPay,
+    });
+    const baseHashTampered = { ...tamperedHash, intent_hash: "0".repeat(64), signatures: [] as any[] };
+    baseHashTampered.signatures.push(await signEnvelope(baseHashTampered, proxyAKey, "proxy"));
+    await request(app).post("/executed").send({ execution: baseHashTampered }).expect(400);
+
+    // No /settle or execution /evidence calls occurred
+    expect(calls.some((c) => c.url.endsWith("/settle"))).toBe(false);
+    expect(calls.some((c) => c.url.endsWith("/evidence") && c.body?.envelope?.envelope_type === "ExecutionEnvelope")).toBe(false);
+
+    // Unknown trace_id without prior /accept
+    const unknownIntent = await makePaymentIntent(proxyAKey, mandateHash, honestPay);
+    const unknownExec = await buildExecutionEnvelope({
+      intentEnvelope: unknownIntent,
+      acceptanceReceipt: acc.body.acceptance,
+      status: "COMPLETED",
+      outputData: {},
+      proxyKey: proxyAKey,
+      payment: honestPay,
+    });
+    await request(app).post("/executed").send({ execution: unknownExec }).expect(403);
+  });
+
+  it("completes /executed cleanly even when external-bank /settle or witness /evidence fails", async () => {
+    const { app, proxyAKey, mandate, mandateHash } = await setupMandateApp(
+      { demoMode: true },
+      async (url) => {
+        if (url.endsWith("/settle")) throw new Error("ECONNREFUSED");
+        return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 });
+      }
+    );
+    const intent = await makePaymentIntent(proxyAKey, mandateHash, honestPay);
+    const acc = await request(app)
+      .post("/accept")
+      .send({ intent, estimated_cost_usd: 4800, mandate, policy_mode: "enforcement" })
+      .expect(200);
+    const exec = await buildExecutionEnvelope({
+      intentEnvelope: intent,
+      acceptanceReceipt: acc.body.acceptance,
+      status: "COMPLETED",
+      outputData: { ok: true },
+      proxyKey: proxyAKey,
+      payment: honestPay,
+    });
+    const res = await request(app).post("/executed").send({ execution: exec }).expect(200);
+    expect(res.body.execution.signatures).toHaveLength(2);
   });
 });

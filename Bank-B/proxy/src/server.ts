@@ -11,10 +11,19 @@ import {
   KeyRegistry,
   type PublicKeySource,
   type IntentEnvelope,
+  type AcceptanceReceipt,
   type ExecutionEnvelope,
+  type MandateEnvelope,
   type KeyPair,
   type SignatureBlock,
-  signEnvelope,
+  type SignerRole,
+  VALID_SIGNER_ROLES,
+  evaluateMandatePolicy,
+  validatePaymentTerms,
+  toCents,
+  computeEnvelopeHash,
+  verifySignature,
+  didFromKid,
 } from "@trustagentai/a2a-core";
 import {
   initDb,
@@ -77,7 +86,7 @@ function initProxyB(proxyBKey: KeyPair, proxyAPublicKeys: PublicKeySource) {
     maxSingleActionUsd: 1_000_000, // Loosened: Agent decides
     dailyBudgetUsd: 1_000_000, // Loosened: Agent decides
     allowedTools: [
-      "get_security_report", "security_posture_report", "get_security_posture_report", "get_document", "execute_wire_transfer",
+      "get_security_report", "security_posture_report", "get_security_posture_report", "get_document", "execute_wire_transfer", "execute_payment",
       "GetSecurityReport", "SecurityPostureReport", "GetSecurityPostureReport", "GetDocument", "ExecuteWireTransfer",
       "get-security-report", "security-posture-report", "execute-wire-transfer"
     ],
@@ -95,6 +104,10 @@ export interface ServerConfig {
   dbPath: string;
   keystorePath: string;
   keystoreKek: string;
+  externalBankUrl?: string;
+  trustAgentUrl?: string;
+  policyMode?: "passive" | "enforcement";
+  demoMode?: boolean;
 }
 
 export async function buildServer(config: ServerConfig): Promise<{ app: express.Express }> {
@@ -103,19 +116,47 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
   const sseBus = new SseBus();
   setSseBus(sseBus);
 
+  const witnessUrl = config.trustAgentUrl ?? process.env.TRUSTAGENT_URL ?? TRUSTAGENT_URL;
+  const externalBankUrl = config.externalBankUrl ?? process.env.EXTERNAL_BANK_URL;
+  const serverPolicyMode: "passive" | "enforcement" =
+    config.policyMode ?? (process.env.POLICY_MODE === "passive" ? "passive" : "enforcement");
+  const demoMode = config.demoMode ?? process.env.DEMO_MODE === "true";
+
   const proxyAPublicKeys = new KeyRegistry();
   initProxyB(proxyKey, proxyAPublicKeys);
 
   // Delta #3: register our key with the independent witness so it can verify
   // our Acceptance signature before co-signing. Best-effort in the background.
-  if (TRUSTAGENT_URL) {
+  if (witnessUrl) {
     const pubHex = Buffer.from(proxyKey.publicKey).toString("hex");
-    registerWithWitness(TRUSTAGENT_URL, PROXY_KID, pubHex).catch((e) =>
+    registerWithWitness(witnessUrl, PROXY_KID, pubHex).catch((e) =>
       console.warn("[key-exchange] witness registration failed", e)
     );
   }
 
   const pendingAnchorTraces = new Set<string>();
+  const acceptedHandshakes = new Map<
+    string,
+    { intent: IntentEnvelope; acceptance: AcceptanceReceipt; settlementScenario: string; executed: boolean }
+  >();
+  const consumedMandates = new Map<string, string>();
+
+  async function postWitnessEvidence(envelope: unknown): Promise<void> {
+    if (!witnessUrl) return;
+    try {
+      const resp = await fetch(`${witnessUrl}/evidence`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ envelope }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!resp.ok) {
+        console.warn(`[bank-b-proxy] witness /evidence returned ${resp.status}`);
+      }
+    } catch (err) {
+      console.warn("[bank-b-proxy] witness /evidence request failed:", err);
+    }
+  }
 
   async function runAnchor(traceIds: string[]) {
     try {
@@ -165,13 +206,14 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
   app.get("/health", (_req, res) => res.json({ ok: true }));
 
   app.post("/register-peer-key", async (req, res) => {
-    const { kid, publicKeyHex, endorsement, timestamp } = req.body as {
+    const { kid, publicKeyHex, endorsement, timestamp, role } = req.body as {
       kid?: string;
       publicKeyHex?: string;
       endorsement?: SignatureBlock;
       /** Required alongside `endorsement` — the exact timestamp the caller
        *  signed into the rotation attestation. */
       timestamp?: string;
+      role?: SignerRole;
     };
     if (!kid || !publicKeyHex) {
       res.status(400).json({ error: "kid and publicKeyHex are required" });
@@ -181,13 +223,18 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
       res.status(400).json({ error: "timestamp is required alongside endorsement" });
       return;
     }
+    const resolvedRole: SignerRole = role ?? "proxy";
+    if (!VALID_SIGNER_ROLES.has(resolvedRole)) {
+      res.status(400).json({ error: "Invalid signer role" });
+      return;
+    }
     try {
-      await proxyAPublicKeys.registerByKid(kid, publicKeyHex, endorsement, timestamp);
-      console.log(`[bank-b-proxy] registered peer key: ${kid}`);
+      await proxyAPublicKeys.registerByKid(kid, publicKeyHex, endorsement, timestamp, resolvedRole);
+      console.log(`[bank-b-proxy] registered peer key: ${kid} (role=${resolvedRole})`);
       res.json({ ok: true });
     } catch (err) {
       console.warn(`[bank-b-proxy] key registration refused for ${kid}`, err);
-      res.status(400).json({ error: String(err) });
+      res.status(400).json({ error: err instanceof Error ? err.message : "Key registration refused" });
     }
   });
 
@@ -223,8 +270,15 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
     res.json(history);
   });
 
+  // TODO(security): unauthenticated demo endpoint — gated behind DEMO_MODE=true; add service auth before production.
   app.post("/reset", (_req, res) => {
+    if (!demoMode) {
+      res.status(403).json({ error: "reset is disabled unless DEMO_MODE=true" });
+      return;
+    }
     pendingAnchorTraces.clear();
+    acceptedHandshakes.clear();
+    consumedMandates.clear();
     initProxyB(proxyKey, proxyAPublicKeys);
     clearEnvelopes();
     sseBus.broadcast("demo-reset", { ts: new Date().toISOString() });
@@ -261,71 +315,130 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
   });
 
   app.post("/accept", async (req, res) => {
-    const { intent, estimated_cost_usd = 0 } = req.body as {
-      intent: IntentEnvelope;
-      estimated_cost_usd: number;
+    const { intent, estimated_cost_usd = 0, mandate, policy_mode, settlement_scenario } = req.body as {
+      intent?: IntentEnvelope;
+      estimated_cost_usd?: number;
+      mandate?: MandateEnvelope;
+      policy_mode?: string;
+      settlement_scenario?: string;
     };
 
-    const ts = new Date().toISOString();
-    const tool = intent.target?.tool_name;
-    const traceId = intent.trace_id;
-
-    // ── Call Bank-B Decision Agent (Real Agent Loop) ──
-    let manualRejection: { reason: string; errorCode: number } | undefined;
-    try {
-      const agentResp = await fetch("http://bank-b-agent:4002/decide", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ intent, cost: estimated_cost_usd })
-      });
-      if (agentResp.ok) {
-        const decision = await agentResp.json() as { decision: string, reason: string, errorCode?: string };
-        if (decision.decision === "reject") {
-          manualRejection = {
-            reason: decision.reason,
-            errorCode: decision.errorCode === "ERR_BUDGET_EXCEEDED" ? -32002 : -32001
-          };
-        }
-      }
-    } catch (err) {
-      console.error("[bank-b-proxy] Decision Agent unreachable, falling back to static policy:", err);
-    }
-
-    const result = await proxyB.handleIntent(intent, estimated_cost_usd, manualRejection);
-
-    if (result.error || !result.acceptance) {
-      saveEnvelope(traceId + ":intent", "INTENT", traceId, intent, JSON.stringify(intent.signatures));
-      if (result.denial) {
-        saveEnvelope(traceId + ":denied", "DENIED", traceId, result.denial, JSON.stringify(result.denial.signatures));
-      }
-
-      sseBus.broadcast("intent-rejected", {
-        traceId,
-        tool,
-        cost: estimated_cost_usd,
-        errorCode: result.errorCode,
-        reason: result.error,
-        ts,
-      });
-
-      console.log(`[bank-b-proxy] REJECTED ${traceId} — ${result.error}`);
-      res.status(400).json({ error: result.error, errorCode: result.errorCode });
-      pendingAnchorTraces.add(traceId);
+    if (!intent || typeof intent !== "object" || typeof intent.trace_id !== "string" || !Array.isArray(intent.signatures)) {
+      res.status(400).json({ error: "Invalid intent envelope" });
       return;
     }
 
-    saveEnvelope(traceId + ":intent", "INTENT", traceId, intent, JSON.stringify(intent.signatures));
-    saveEnvelope(traceId + ":acceptance", "ACCEPTANCE", traceId, result.acceptance, JSON.stringify(result.acceptance.signatures));
+    try {
+      const ts = new Date().toISOString();
+      const tool = intent.target?.tool_name;
+      const traceId = intent.trace_id;
 
-    sseBus.broadcast("intent-accepted", {
-      traceId,
-      tool,
-      cost: estimated_cost_usd,
-      ts,
-    });
+      // TODO(security): caller-supplied policy_mode and settlement_scenario overrides are demo-only (DEMO_MODE=true).
+      const effectivePolicyMode: "passive" | "enforcement" =
+        demoMode && (policy_mode === "passive" || policy_mode === "enforcement")
+          ? policy_mode
+          : serverPolicyMode;
+      const effectiveScenario =
+        demoMode && typeof settlement_scenario === "string" ? settlement_scenario : "honest";
 
-    console.log(`[bank-b-proxy] ACCEPTED ${traceId} — tool=${tool} cost=${estimated_cost_usd}`);
-    res.json({ acceptance: result.acceptance });
+      let manualRejection: { reason: string; errorCode: number } | undefined;
+      if (mandate !== undefined) {
+        const evalRes = await evaluateMandatePolicy(
+          mandate,
+          intent,
+          (kid, at, role) => proxyAPublicKeys.resolveActiveByKid(kid, at, role),
+          ts
+        );
+        let failureReason: string | undefined = evalRes.valid ? undefined : evalRes.summary;
+        if (!failureReason && typeof intent.mandate_hash === "string") {
+          const existingTrace = consumedMandates.get(intent.mandate_hash);
+          if (existingTrace && existingTrace !== traceId) {
+            failureReason = "MANDATE_REPLAYED: mandate_hash already consumed by another trace";
+          }
+        }
+        if (effectivePolicyMode === "enforcement" && failureReason) {
+          manualRejection = { reason: failureReason, errorCode: -32001 };
+        }
+      } else {
+        // ── Call Bank-B Decision Agent (Real Agent Loop) ──
+        try {
+          const agentResp = await fetch("http://bank-b-agent:4002/decide", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ intent, cost: estimated_cost_usd }),
+          });
+          if (agentResp.ok) {
+            const decision = await agentResp.json() as { decision: string; reason: string; errorCode?: string };
+            if (decision.decision === "reject") {
+              manualRejection = {
+                reason: decision.reason,
+                errorCode: decision.errorCode === "ERR_BUDGET_EXCEEDED" ? -32002 : -32001,
+              };
+            }
+          }
+        } catch (err) {
+          console.error("[bank-b-proxy] Decision Agent unreachable, falling back to static policy:", err);
+        }
+      }
+
+      const result = await proxyB.handleIntent(intent, estimated_cost_usd, manualRejection);
+
+      if (result.error || !result.acceptance) {
+        saveEnvelope(traceId + ":intent", "INTENT", traceId, intent, JSON.stringify(intent.signatures));
+        if (result.denial) {
+          saveEnvelope(traceId + ":denied", "DENIED", traceId, result.denial, JSON.stringify(result.denial.signatures));
+          if (mandate !== undefined) {
+            // Witness requires INTENT before ACCEPTANCE for causal ordering.
+            await postWitnessEvidence(intent);
+            await postWitnessEvidence(result.denial);
+          }
+        }
+
+        sseBus.broadcast("intent-rejected", {
+          traceId,
+          tool,
+          cost: estimated_cost_usd,
+          errorCode: result.errorCode,
+          reason: result.error,
+          ts,
+        });
+
+        console.log(`[bank-b-proxy] REJECTED ${traceId} — ${result.error}`);
+        res.status(400).json({
+          error: result.error,
+          errorCode: result.errorCode,
+          ...(result.denial ? { acceptance: result.denial } : {}),
+        });
+        pendingAnchorTraces.add(traceId);
+        return;
+      }
+
+      acceptedHandshakes.set(traceId, {
+        intent,
+        acceptance: result.acceptance,
+        settlementScenario: effectiveScenario,
+        executed: false,
+      });
+      if (typeof intent.mandate_hash === "string" && !consumedMandates.has(intent.mandate_hash)) {
+        consumedMandates.set(intent.mandate_hash, traceId);
+      }
+
+      saveEnvelope(traceId + ":intent", "INTENT", traceId, intent, JSON.stringify(intent.signatures));
+      saveEnvelope(traceId + ":acceptance", "ACCEPTANCE", traceId, result.acceptance, JSON.stringify(result.acceptance.signatures));
+
+      sseBus.broadcast("intent-accepted", {
+        traceId,
+        tool,
+        cost: estimated_cost_usd,
+        ts,
+      });
+
+      console.log(`[bank-b-proxy] ACCEPTED ${traceId} — tool=${tool} cost=${estimated_cost_usd}`);
+      res.json({ acceptance: result.acceptance });
+    } catch (err) {
+      console.error("[bank-b-proxy] /accept failed:", err);
+      res.status(500).json({ error: "Internal server error" });
+    }
   });
 
   app.post("/anchor", async (_req, res) => {
@@ -427,26 +540,133 @@ export async function buildServer(config: ServerConfig): Promise<{ app: express.
   });
 
   app.post("/executed", async (req, res) => {
-    const { execution } = req.body as { execution: ExecutionEnvelope };
-    
-    // Dual-sign the execution envelope
-    const sig = await signEnvelope(execution as unknown as Record<string, unknown>, proxyKey, "proxy");
-    execution.signatures.push(sig);
+    const { execution } = req.body as { execution?: ExecutionEnvelope };
+    if (
+      !execution ||
+      typeof execution !== "object" ||
+      typeof execution.trace_id !== "string" ||
+      typeof execution.intent_hash !== "string" ||
+      typeof execution.acceptance_hash !== "string" ||
+      !Array.isArray(execution.signatures)
+    ) {
+      res.status(400).json({ error: "Invalid execution envelope" });
+      return;
+    }
 
-    await proxyB.handleExecution(execution);
+    try {
+      const accepted = acceptedHandshakes.get(execution.trace_id);
+      if (!accepted || accepted.executed) {
+        res.status(403).json({ error: "No unexecuted ACCEPTED handshake for trace_id" });
+        return;
+      }
 
-    saveEnvelope(execution.trace_id + ":execution", "EXECUTION", execution.trace_id, execution, JSON.stringify(execution.signatures));
+      const intentProxySig = accepted.intent.signatures.find((s) => s.role === "proxy");
+      const execProxySig = intentProxySig
+        ? execution.signatures.find(
+            (s) => s.role === "proxy" && s.kid === intentProxySig.kid && didFromKid(s.kid) === didFromKid(intentProxySig.kid)
+          )
+        : undefined;
+      const proxyAPubKey = execProxySig
+        ? proxyAPublicKeys.resolveActiveByKid(execProxySig.kid, new Date().toISOString(), "proxy")
+        : undefined;
+      if (!execProxySig || !proxyAPubKey) {
+        res.status(403).json({ error: "Invalid execution proxy signature" });
+        return;
+      }
+      try {
+        await verifySignature(execution as unknown as Record<string, unknown>, execProxySig, proxyAPubKey);
+      } catch {
+        res.status(403).json({ error: "Invalid execution proxy signature" });
+        return;
+      }
 
-    sseBus.broadcast("execution-complete", {
-      traceId: execution.trace_id,
-      status: execution.status,
-      ts: new Date().toISOString(),
-    });
+      // Re-check after await to prevent concurrent double execution.
+      if (accepted.executed) {
+        res.status(403).json({ error: "No unexecuted ACCEPTED handshake for trace_id" });
+        return;
+      }
 
-    console.log(`[bank-b-proxy] EXECUTED ${execution.trace_id} — ${execution.status}`);
-    res.json({ ok: true, execution });
+      const expectedIntentHash = computeEnvelopeHash(accepted.intent as unknown as Record<string, unknown>);
+      const expectedAcceptanceHash = computeEnvelopeHash(accepted.acceptance as unknown as Record<string, unknown>);
+      if (execution.intent_hash !== expectedIntentHash || execution.acceptance_hash !== expectedAcceptanceHash) {
+        res.status(400).json({ error: "Execution envelope hash binding mismatch" });
+        return;
+      }
 
-    pendingAnchorTraces.add(execution.trace_id);
+      if (accepted.intent.payment !== undefined) {
+        let acceptedPay;
+        let execPay;
+        try {
+          acceptedPay = validatePaymentTerms(accepted.intent.payment);
+          execPay = validatePaymentTerms(execution.payment);
+        } catch {
+          res.status(400).json({ error: "Invalid payment terms in execution envelope" });
+          return;
+        }
+        if (
+          execPay.recipient !== acceptedPay.recipient ||
+          execPay.account !== acceptedPay.account ||
+          execPay.currency !== acceptedPay.currency ||
+          toCents(execPay.amount_usd) !== toCents(acceptedPay.amount_usd)
+        ) {
+          res.status(400).json({ error: "Execution payment terms do not match accepted intent" });
+          return;
+        }
+      } else if (execution.payment !== undefined) {
+        res.status(400).json({ error: "Unexpected payment terms in non-payment execution envelope" });
+        return;
+      }
+
+      accepted.executed = true;
+
+      // Counter-sign once via ProxyBGateway so dualSigned.signatures.length === 2.
+      const dualSigned = await proxyB.handleExecution(execution);
+
+      saveEnvelope(
+        dualSigned.trace_id + ":execution",
+        "EXECUTION",
+        dualSigned.trace_id,
+        dualSigned,
+        JSON.stringify(dualSigned.signatures)
+      );
+
+      sseBus.broadcast("execution-complete", {
+        traceId: dualSigned.trace_id,
+        status: dualSigned.status,
+        ts: new Date().toISOString(),
+      });
+
+      if (dualSigned.payment) {
+        await postWitnessEvidence(dualSigned);
+        if (externalBankUrl) {
+          try {
+            const settleResp = await fetch(`${externalBankUrl}/settle`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                trace_id: dualSigned.trace_id,
+                payment: dualSigned.payment,
+                scenario: accepted.settlementScenario,
+              }),
+              signal: AbortSignal.timeout(5000),
+            });
+            if (!settleResp.ok) {
+              console.warn(`[bank-b-proxy] external-bank /settle returned ${settleResp.status} for ${dualSigned.trace_id}`);
+            }
+          } catch (err) {
+            console.warn(`[bank-b-proxy] external-bank /settle failed for ${dualSigned.trace_id}:`, err);
+          }
+        }
+      }
+
+      console.log(`[bank-b-proxy] EXECUTED ${dualSigned.trace_id} — ${dualSigned.status}`);
+      res.json({ ok: true, execution: dualSigned });
+
+      pendingAnchorTraces.add(dualSigned.trace_id);
+    } catch (err) {
+      console.error("[bank-b-proxy] /executed failed:", err);
+      res.status(500).json({ error: "Internal server error" });
+    }
   });
 
   app.post("/anchor-now", async (_req, res) => {
