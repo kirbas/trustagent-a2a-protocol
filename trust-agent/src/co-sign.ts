@@ -17,6 +17,7 @@
 import { computeEnvelopeHash, signEnvelope, verifySignature } from "./crypto.js";
 import type { KeyPair, SignatureBlock } from "./crypto.js";
 import type { IntentEnvelope, AcceptanceReceipt } from "./envelopes.js";
+import { didFromKid } from "./key-registry.js";
 
 /** Resolve a signing key id to its public key, or undefined if unknown. */
 export type PublicKeyLookup = (kid: string) => Uint8Array | undefined;
@@ -80,8 +81,18 @@ export async function verifyHandshake(
     throw new Error("acceptance does not bind the intent hash");
   }
 
-  await verifyUnderRegistry(intent, requireProxySignature(intent, "intent"), lookup);
-  await verifyUnderRegistry(acceptance, requireProxySignature(acceptance, "acceptance"), lookup);
+  const intentSig = requireProxySignature(intent, "intent");
+  const acceptSig = requireProxySignature(acceptance, "acceptance");
+  const intentSignerDid = didFromKid(intentSig.kid);
+  const acceptSignerDid = didFromKid(acceptSig.kid);
+  if (intentSignerDid === acceptSignerDid) {
+    throw new Error("intent and acceptance must be signed by distinct proxy DIDs");
+  }
+  if (acceptSignerDid !== intent.target.did) {
+    throw new Error(`acceptance signer DID (${acceptSignerDid}) does not match intent.target.did (${intent.target.did})`);
+  }
+  await verifyUnderRegistry(intent, intentSig, lookup);
+  await verifyUnderRegistry(acceptance, acceptSig, lookup);
 }
 
 /**

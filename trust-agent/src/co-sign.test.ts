@@ -144,3 +144,28 @@ describe("buildCoSignReceipt / verifyCoSignReceipt", () => {
     ).rejects.toThrow();
   });
 });
+
+describe("verifyHandshake identity binding", () => {
+  it("rejects when intent and acceptance are signed by the same proxy DID", async () => {
+    const h = await makeHandshake();
+    const selfAccepted = await buildAcceptanceReceipt({
+      intentEnvelope: h.intent,
+      policyEvalInput: { decision: "ACCEPTED" },
+      proxyKey: h.proxyAKey,
+    });
+    await expect(verifyHandshake(h.intent, selfAccepted, lookupFor(h))).rejects.toThrow(/distinct|target/i);
+  });
+
+  it("rejects when acceptance signer DID does not match intent.target.did", async () => {
+    const h = await makeHandshake();
+    const rogueKey = await generateKeyPair("did:workload:bank-c-proxy#key-1");
+    const wrongTargetAccept = await buildAcceptanceReceipt({
+      intentEnvelope: h.intent,
+      policyEvalInput: { decision: "ACCEPTED" },
+      proxyKey: rogueKey,
+    });
+    const lookup = (kid: string) =>
+      kid === rogueKey.kid ? rogueKey.publicKey : lookupFor(h)(kid);
+    await expect(verifyHandshake(h.intent, wrongTargetAccept, lookup)).rejects.toThrow(/target/i);
+  });
+});

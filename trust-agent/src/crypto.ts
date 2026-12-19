@@ -21,8 +21,10 @@ export interface KeyPair {
   kid: string;            // e.g. "did:workload:proxy-A#key-1"
 }
 
+export type SignerRole = "proxy" | "agent" | "witness" | "principal" | "external_executor";
+
 export interface SignatureBlock {
-  role: "proxy" | "agent" | "witness";
+  role: SignerRole;
   kid: string;
   alg: "EdDSA";
   signed_digest: string;  // hex SHA-256 of the JCS envelope
@@ -140,7 +142,7 @@ export function sha256(input: string | Buffer): string {
 export async function signEnvelope(
   envelope: Record<string, unknown>,
   keyPair: KeyPair,
-  role: "proxy" | "agent" | "witness" = "proxy",
+  role: SignerRole = "proxy",
   attestationRef?: string
 ): Promise<SignatureBlock> {
   const signed_digest = computeEnvelopeHash(envelope);
